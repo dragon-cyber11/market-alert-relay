@@ -1,1 +1,1 @@
-2026-12-04T18:15:04Z latest_newsid=9880605 count=20 send=보낼것없음
+2026-12-04T18:25:07Z latest_newsid=9880624 count=20 send=보낼것없음 lag최근3건=10~12초(중앙12초)
