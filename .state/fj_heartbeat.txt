@@ -1,1 +1,1 @@
-2026-12-05T05:45:23Z latest_newsid=9881236 count=20 send=보낼것없음
+2026-12-05T05:55:24Z latest_newsid=9881236 count=20 send=보낼것없음
