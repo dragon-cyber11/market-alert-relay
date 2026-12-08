@@ -238,13 +238,15 @@ def fetch_empsit():
     t = to_text(http_get("https://www.bls.gov/news.release/empsit.nr0.htm", ua))
     items = []
     # NFP 는 달마다 표현이 갈린다:
-    #   "employment (-23,000) and the unemployment rate ..."  (괄호에 부호 포함)
-    #   "employment rose by 254,000 in September"             (동사+by, 부호는 동사로)
+    #   "employment (-23,000) and the unemployment rate ..."             (괄호가 바로 뒤)
+    #   "employment rose by 254,000 in September"                        (동사+by, 부호는 동사로)
+    #   "employment was essentially unchanged in November (-6,000)"      (괄호가 문장 뒤쪽, 12/4 실제)
+    # 같은 문장(소수점 아닌 마침표 전) 안의 첫 부호 달린 괄호 숫자를 쓴다.
     m = re.search(r"nonfarm payroll employment\b", t, re.I)
     nfp_val = ""
     if m:
-        seg = t[m.end():m.end() + 90]
-        paren = re.match(r"\s*\(([+\-][\d,]+)\)", seg)
+        seg = re.split(_SENTENCE_END, t[m.end():m.end() + 160])[0]
+        paren = re.search(r"\(([+\-][\d,]+)\)", seg)
         if paren:
             nfp_val = paren.group(1)
         else:
