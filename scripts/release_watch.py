@@ -173,7 +173,10 @@ def _fomc_range(text):
         if m.group(2):
             v += int(m.group(2)) / int(m.group(3))
         return v
-    m = re.search(r"federal funds rate at\s+([\d\-/]+)\s+to\s+([\d\-/]+)\s+percent", text, re.I)
+    # 동결: "federal funds rate at 3-3/4 to 4 percent"
+    # 변경: "federal funds rate by 1/4 percentage point to 3-3/4 to 4 percent" (9/16 실제)
+    m = re.search(r"federal funds rate (?:at|by [\d/]+ percentage points? to)\s+"
+                  r"([\d\-/]+)\s+to\s+([\d\-/]+)\s+percent", text, re.I)
     if not m:
         return ""
     lo, hi = frac(m.group(1)), frac(m.group(2))
@@ -602,9 +605,24 @@ _doc_cache = {}         # 결정문 링크 -> detail
 
 def _cached_doc(link, parse):
     if link not in _doc_cache:
+        d = parse(link)
+        # 본문을 못 읽어 링크만 남은 결과는 캐시하지 않는다. 발표 직후 몇 초는
+        # 문서가 아직 안 올라와 실패하는데, 그걸 캐시하면 다음 시도도 링크만 나간다.
+        if _link_only(d):
+            return d
         _doc_cache.clear()
-        _doc_cache[link] = parse(link)
+        _doc_cache[link] = d
     return _doc_cache[link]
+
+
+def _link_only(detail):
+    items = (detail or {}).get("items") or []
+    return bool(items) and all(i.get("kind") == "plain" and
+                               str(i.get("value", "")).startswith("http") for i in items)
+
+
+# 본문 파싱이 실패해 링크만 있을 때, 발표 후 이 시간까지는 보내지 않고 다시 시도한다.
+LINK_ONLY_GRACE_SECONDS = 60
 
 
 _ECB_ACTION = {"raise": "인상", "increase": "인상", "lower": "인하", "reduce": "인하",
@@ -643,7 +661,8 @@ def fetch_ecb():
 def _parse_boj(link):
     raw, _ = http_get_bytes(link, BROWSER_UA, timeout=15)
     t = pdf_text(raw) or ""
-    vote = re.search(r"by (?:an? )?(unanimous|\d+-\d+ majority) vote", t, re.I)
+    # "by a unanimous vote" 또는 "(an 8-1 majority vote)" (10/30 실제)
+    vote = re.search(r"(?:by|\()\s*(?:an? )?(unanimous|\d+-\d+ majority) vote", t, re.I)
     head = ""
     if vote:
         head = "만장일치" if vote.group(1).lower() == "unanimous" \
@@ -934,6 +953,10 @@ def tick(bot_token, cal_events, now_epoch=None, send=None):
         if slot.get("baseline_for") != event_id:
             continue
         if fingerprint == slot.get("baseline") or detail is None:
+            continue
+        # 새 발표는 감지됐지만 본문을 아직 못 읽었다(10/28 FOMC·10/30 BOJ 가 링크만
+        # 나간 원인). 1분까지는 다음 확인 때 다시 읽고, 그래도 안 되면 링크라도 보낸다.
+        if _link_only(detail) and since < LINK_ONLY_GRACE_SECONDS:
             continue
 
         msg = build_message(w["label"], detail, events)
