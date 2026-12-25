@@ -59,7 +59,7 @@ class Relay(unittest.TestCase):
         self.tg, self.fj = Telegram(self.f), FJ(self.f)
         gemini(self.f, delay=0.02)
         self.dir = tempfile.mkdtemp()
-        for m, names in ((fj, ("LAST_ID_FILE", "HEARTBEAT_FILE", "SENT_TITLES_FILE", "INFO_CACHE_FILE", "FAIL_FILE")),
+        for m, names in ((fj, ("LAST_ID_FILE", "HEARTBEAT_FILE", "HANDLED_FILE", "INFO_CACHE_FILE", "FAIL_FILE")),
                          (pre, ("STATE_FILE", "CACHE_FILE")), (cal, ("STATE_PATH",)), (rw, ("STATE_FILE",))):
             for n in names:
                 setattr(m, n, os.path.join(self.dir, os.path.basename(getattr(m, n))))
@@ -70,7 +70,7 @@ class Relay(unittest.TestCase):
 
     def restart(self):
         """프로세스가 새로 뜬 것과 같게 — 파일에 남은 것만 이어진다."""
-        fj._last_id = fj._titles = fj._fail = None
+        fj._handled = fj._fail = None
         fj.SEND_LOG.clear(); fj.FEED_LAG.clear()
         pre._events, pre._fetched_at, pre._next_try = [], None, 0.0
         cal._next_check = 0.0
@@ -119,6 +119,40 @@ class News(Relay):
             fj.poll_news()
         self.assertEqual(self.heads(), ["번역:n%d" % i for i in range(1, 46)])
 
+    def test_번호는_작은데_나중에_올라온_글(self):
+        """2026-12-23 22:30: 119번까지 본 뒤에 108~110번(GDP 확정치)이 올라왔고, 봇이 버렸다."""
+        for i in (107, 111, 119):
+            self.fj.add(i, "n%d" % i)
+        fj.poll_news()
+        self.fj.add(108, "US GDP QoQ Final 4.3%", age=0)
+        self.fj.add(110, "US Core PCE Prices Final 2.6%", age=0)
+        self.restart()                                      # 그 사이 새로 떠도
+        fj.poll_news(); fj.poll_news()
+        self.assertEqual(self.heads()[3:], ["번역:US GDP QoQ Final 4.3%", "번역:US Core PCE Prices Final 2.6%"])
+
+    def test_보낸_글의_제목이_고쳐져도_다시_보내지_않는다(self):
+        self.fj.add(101, "Fed's Walller speaks")
+        fj.poll_news()
+        self.fj.add(101, "Fed's Waller speaks")
+        self.restart(); fj.poll_news()
+        self.assertEqual(len(self.tg.got), 1)
+
+    def test_옛_형식에서_넘어와도_겹치거나_빠지지_않는다(self):
+        for i in (101, 102, 103):
+            self.fj.add(i, "n%d" % i)
+        os.remove(fj.HANDLED_FILE)                          # 옛 봇: 마지막 번호와 제목만 적어 뒀다
+        fj.atomic_write(fj.LAST_ID_FILE, "102")
+        fj.atomic_write(fj.HANDLED_FILE, json.dumps({"n102": int(time.time())}))
+        self.restart(); fj.poll_news(); fj.poll_news()
+        self.assertEqual(self.heads(), ["번역:n103"])
+
+    def test_주말처럼_오래_조용해도_다음_글을_보낸다(self):
+        old = {k: t - 3 * 86400 for k, t in json.load(open(fj.HANDLED_FILE)).items()}
+        fj.atomic_write(fj.HANDLED_FILE, json.dumps(old))
+        self.fj.add(101, "monday news")
+        self.restart(); fj.poll_news()
+        self.assertEqual(self.heads(), ["번역:monday news"])
+
     def test_응답_없는_글은_다시_보내지_않고_나머지는_이어간다(self):
         for i in (1, 2, 3):
             self.fj.add(100 + i, "n%d" % i)
@@ -131,7 +165,7 @@ class News(Relay):
             self.fj.add(100 + i, "n%d" % i)
         self.tg.script = ["ok", (403, "bot was kicked")]
         fj.poll_news()
-        self.assertEqual((self.heads(), fj._last_id), (["번역:n1"], 101))
+        self.assertEqual(self.heads(), ["번역:n1"])
         self.restart(); fj.poll_news()
         self.assertEqual(self.heads(), ["번역:n1", "번역:n2", "번역:n3"])
 

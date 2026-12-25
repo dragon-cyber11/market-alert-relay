@@ -6,9 +6,11 @@
 
   http_request()  연결을 재사용하는 요청. 러너 실측(2026-12): 새 연결은 뉴스 확인 0.43초·
                   텔레그램 전송 0.64초, 재사용하면 0.12초·0.16초.
+  Handled         이미 처리한 글의 기록.
   send_message()  텔레그램 전송. 결과를 다섯 가지로 구분해 돌려준다.
   to_korean()     Gemini -> 구글 -> MyMemory 순 번역.
 """
+import calendar
 import collections
 import gzip
 import http.client
@@ -166,8 +168,8 @@ def _via_urllib(url, data, hdrs, timeout, method):
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return _finish(url, r.status, "", r.headers, r.read())
-    except urllib.error.HTTPError as e:
-        _finish(url, e.code, e.reason, e.headers, e.read())
+    except urllib.error.HTTPError as e:     # urllib 은 304(안 바뀜)도 오류로 올린다
+        return _finish(url, e.code, e.reason, e.headers, e.read())
     except urllib.error.URLError as e:
         raise NotSent(e.reason)
 
@@ -182,6 +184,74 @@ def get_json(url, headers=None, timeout=15, tries=3, backoff=(1.0, 3.0)):
             if fatal or att == tries - 1:
                 raise
             time.sleep(backoff[min(att, len(backoff) - 1)])
+
+
+# ---------------------------------------------------------------- 상태 파일
+#
+# 어디까지 보냈는지를 STATE_DIR 의 작은 파일들에 적는다. run.sh 가 바뀔 때마다 저장소에 올린다
+# (이름에 cache 가 든 파일은 빼고).
+
+STATE_DIR = os.environ.get("STATE_DIR", ".state")
+
+
+def atomic_write(path, text):
+    """임시 파일에 다 쓴 뒤 바꿔치기. 도중에 죽어도 반쯤 쓰인 파일이 남지 않는다."""
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def load_json(path):
+    """JSON 객체. 없거나 깨졌으면 빈 dict."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def minutes_since(path):
+    """하트비트 파일 첫 칸의 시각(UTC)부터 지난 분. 없거나 못 읽으면 0."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            at = calendar.timegm(time.strptime(f.read(20), "%Y-%m-%dT%H:%M:%SZ"))
+    except (OSError, ValueError):
+        return 0
+    return int(time.time() - at) // 60
+
+
+class Handled:
+    """이미 처리한 글의 기록. {번호 또는 제목: 처리한 시각}
+
+    '마지막으로 본 번호보다 큰 글'만 새 글로 치면 글이 빠진다. 번호는 글을 쓰기 시작할 때
+    붙어서, 나중에 올라온 글의 번호가 더 작을 수 있다. 2026-12-23 미국 GDP 확정치가 그렇게
+    빠졌다(파이낸셜주스 이틀에 9건, 월스트리트견문 한 달에 60건)."""
+
+    def __init__(self, path, keep=1000, same_title=24 * 3600):
+        self.path, self.keep, self.same_title = path, keep, same_title
+        self.at = {k: t for k, t in load_json(path).items() if isinstance(t, (int, float))}
+
+    def newest(self):
+        """기록된 가장 큰 번호. 없으면 0."""
+        return max((int(k) for k in self.at if k.isdigit()), default=0)
+
+    def has(self, number, title):
+        """처리한 번호이거나, 같은 제목을 하루 안에 이미 처리했으면 True."""
+        return str(number) in self.at or time.time() - self.at.get(title, 0) < self.same_title
+
+    def add(self, number, title):
+        self.at[str(number)] = int(time.time())
+        if title:
+            self.at[title] = int(time.time())
+
+    def save(self):
+        """최근 것 keep 개만 남긴다."""
+        self.at = dict(sorted(self.at.items(), key=lambda x: x[1], reverse=True)[:self.keep])
+        atomic_write(self.path, json.dumps(self.at, ensure_ascii=False))
 
 
 # ---------------------------------------------------------------- 텔레그램

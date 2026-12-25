@@ -27,23 +27,21 @@ sys.modules.setdefault("financialjuice_relay", sys.modules[__name__])
 
 import botlib
 import indicators_ko
+from botlib import STATE_DIR, atomic_write, load_json
 
 HOME_URL = "https://www.financialjuice.com/home"
 API_URL = "https://live.financialjuice.com/FJService.asmx/"
 CHAT_ID = "@haesunking"
 
-STATE_DIR = os.environ.get("STATE_DIR", ".state")
-LAST_ID_FILE = os.path.join(STATE_DIR, "fj_last_newsid.txt")
+LAST_ID_FILE = os.path.join(STATE_DIR, "fj_last_newsid.txt")    # 옛 형식. 넘어올 때 한 번만 읽는다
 HEARTBEAT_FILE = os.path.join(STATE_DIR, "fj_heartbeat.txt")
-SENT_TITLES_FILE = os.path.join(STATE_DIR, "fj_sent_titles.json")
+HANDLED_FILE = os.path.join(STATE_DIR, "fj_sent_titles.json")
 INFO_CACHE_FILE = os.path.join(STATE_DIR, "fj_info_cache.txt")  # 이름에 cache 가 들면 저장하지 않는다
 FAIL_FILE = os.path.join(STATE_DIR, "fj_fail.json")
 
-SENT_TITLES_TTL_SECONDS = 24 * 3600   # 같은 제목은 24시간 안에는 다시 안 보냄
-SENT_TITLES_MAX = 500
 INFO_TTL_SECONDS = 900                # info(API 인증값)는 15분마다 새로 받는다
 
-# API 는 한 번에 20건만 준다. 봇이 잠깐 끊겼다 돌아오면 마지막으로 보낸 글에 닿을 때까지
+# API 는 한 번에 20건만 준다. 봇이 잠깐 끊겼다 돌아오면 이미 처리한 글에 닿을 때까지
 # 과거 페이지를 되짚는다(최대 10페이지). 단 오래 멈췄다 돌아왔을 때 묵은 속보가 쏟아져
 # 새 속보를 막지 않도록, MAX_AGE_SECONDS 보다 오래된 글은 보내지 않는다.
 MAX_BACKFILL_PAGES = 10
@@ -51,7 +49,7 @@ MAX_AGE_SECONDS = 3600
 MAX_PER_CYCLE = 18                    # 한 번에 보내는 최대 건수. 나머지는 다음 주기에 이어서
 MAX_TITLE_CHARS = 1200                # 원문+번역이 텔레그램 4096자 제한을 넘지 않게
 FAIL_ALERT_AFTER_SECONDS = 300        # 이만큼 계속 못 가져오면 채널에 한 번 알린다
-GAP_ALERT_SECONDS = 1800              # 이만큼 멎었다가 다시 시작하면 채널에 알린다
+GAP_ALERT_MINUTES = 30                # 이만큼 멎었다가 다시 시작하면 채널에 알린다
 HEARTBEAT_SECONDS = 60
 
 # 새 글 확인 간격. 파이낸셜주스는 GitHub 러너 IP 에 분당 약 30회만 허용한다(처음 ~34회
@@ -139,17 +137,18 @@ def epoch_of(n):
     return int(t.timestamp()) if t else int(time.time())
 
 
-def collect_items(last_id, do_backfill):
-    """최신 페이지부터, 필요하면 last_id 에 닿을 때까지 과거 페이지도 이어 붙인다."""
+def collect_items(known):
+    """최신 20건. known(처리한 가장 큰 번호)보다 새 글이 더 있으면 과거 페이지도 이어 붙인다.
+    known 이 0 이면 처음 실행이라 되짚지 않는다."""
     info = get_info()
     items = fetch_news(info)
     if not items:                      # info 가 만료됐을 수 있다. 새로 받아 한 번 더
         info = get_info(force=True)
         items = fetch_news(info)
     by_id = {news_id_of(n): n for n in items if news_id_of(n) > 0}
-    for _ in range(MAX_BACKFILL_PAGES if do_backfill and by_id else 0):
+    for _ in range(MAX_BACKFILL_PAGES if known and by_id else 0):
         oldest = min(by_id)
-        if oldest <= last_id or time.time() - epoch_of(by_id[oldest]) > MAX_AGE_SECONDS:
+        if oldest <= known or time.time() - epoch_of(by_id[oldest]) > MAX_AGE_SECONDS:
             break
         page = {news_id_of(n): n for n in fetch_news(info, oldest) if news_id_of(n) > 0}
         if not set(page) - set(by_id):  # 더 과거가 없거나 같은 것만 옴
@@ -202,47 +201,6 @@ def clip(text, limit=MAX_TITLE_CHARS):
 
 # ---------------------------------------------------------------- 상태 파일
 
-def atomic_write(path, text):
-    """임시 파일에 다 쓴 뒤 바꿔치기. 도중에 죽어도 반쯤 쓰인 파일이 남지 않는다.
-    잘린 NewsID(3421 -> 34)가 커밋되면 이미 보낸 뉴스를 다시 보내게 된다."""
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(text)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
-
-
-def load_json(path):
-    try:
-        with open(path, encoding="utf-8") as f:
-            d = json.load(f)
-        return d if isinstance(d, dict) else {}
-    except Exception:
-        return {}
-
-
-# 처음 한 번만 파일에서 읽고 바뀔 때만 쓴다. 이 둘을 쓰는 건 뉴스 스레드뿐이다.
-_last_id = None
-_titles = None
-
-
-def set_last_id(value):
-    global _last_id
-    if value != _last_id:
-        _last_id = value
-        atomic_write(LAST_ID_FILE, str(int(value)))
-
-
-def save_titles():
-    now = time.time()
-    keep = sorted(((e, t) for t, e in _titles.items() if now - e < SENT_TITLES_TTL_SECONDS),
-                  reverse=True)[:SENT_TITLES_MAX]
-    _titles.clear()
-    _titles.update((t, e) for e, t in keep)
-    atomic_write(SENT_TITLES_FILE, json.dumps(_titles))
-
-
 # 하트비트: 1분마다 새로 써서 살아 있음을 알린다(run.sh 는 저장이 3분 끊기면 멎은 것으로 본다).
 # 내용은 사람이 원인을 찾는 용도다.
 #   send  이번 구간(10분)의 전송 결과
@@ -284,12 +242,11 @@ def translate(title):
 
 
 def deliver(token, batch):
-    """순서대로 보내고, 처리를 마친 마지막 NewsID 를 돌려준다(하나도 못 보냈으면 None)."""
+    """순서대로 보낸다. 잠깐 못 보내는 상황이면 멈추고, 남은 글은 다음 확인 때 다시 새 글로 잡힌다."""
     # 번역은 한꺼번에 시작해 두고 보내는 순서만 지킨다. 그동안 텔레그램에 미리 연결해 둔다.
     jobs = [_translators.submit(translate, it["title"]) for it in batch]
     botlib.preconnect(botlib.TELEGRAM_API)
-    done = None
-    for i, (it, job) in enumerate(zip(batch, jobs)):
+    for it, job in zip(batch, jobs):
         title, ko = it["title"], job.result()
         siren = "\U0001F6A8 " if it["critical"] else ""
         clock = time.strftime("%H:%M", time.gmtime(it["epoch"] + 9 * 3600))
@@ -300,65 +257,68 @@ def deliver(token, batch):
             head, quote = siren + title, "(%s)" % clock
         ok, permanent = send_telegram(token, CHAT_ID, head + "\n" + quote, len(head) + 1)
         if not ok and not permanent:
-            # 일시적 실패. 여기서 멈추고, 못 보낸 것들은 기록에서 지워 다음 주기에 다시 보낸다
-            for rest in batch[i:]:
-                _titles.pop(rest["key"], None)
             print("일시적 전송 실패, 다음 주기에 이어서 재시도")
-            break
-        done = it["nid"]
-        set_last_id(done)
-    return done
+            return
+        _handled.add(it["nid"], it["key"])
+        _handled.save()
+
+
+_handled = None    # 처리한 글 기록. 뉴스 스레드만 쓴다
+
+
+def _first_record(items):
+    """번호 기록이 없으면(처음이거나 옛 형식에서 넘어온 직후) 지금까지의 글은 처리한 것으로
+    적는다. 안 그러면 이미 나간 글이 다시 쏟아진다."""
+    try:
+        with open(LAST_ID_FILE) as f:
+            base = int(f.read())
+    except (OSError, ValueError):
+        base = news_id_of(items[-1])
+    for n in items:
+        if news_id_of(n) <= base:
+            _handled.add(news_id_of(n), normalize_title(clip(n.get("Title"))))
+    _handled.save()
+    print("초기화: NewsID %d 까지는 이미 처리한 것으로 봄" % base)
 
 
 def poll_news():
     """새 글을 한 번 확인해서 보낸다."""
-    global _last_id, _titles
-    first_run = _last_id is None and not os.path.exists(LAST_ID_FILE)
-    if _last_id is None and not first_run:
-        try:
-            with open(LAST_ID_FILE) as f:
-                _last_id = int(f.read().strip() or 0)
-        except ValueError:
-            _last_id = 0
-    if _titles is None:
-        _titles = load_json(SENT_TITLES_FILE)
-
-    items = collect_items(_last_id or 0, do_backfill=not first_run)
+    global _handled
+    if _handled is None:
+        _handled = botlib.Handled(HANDLED_FILE)
+    known = _handled.newest()
+    items = collect_items(known)
     if not items:
         raise RuntimeError("뉴스 응답이 비어 있음")
+    if not known:
+        _first_record(items)
     _hb.update(latest=news_id_of(items[-1]), count=len(items))
-    if first_run:
-        set_last_id(_hb["latest"])
-        print("초기화: 기준 NewsID %s 저장 (이번 실행은 발송 안 함)" % _last_id)
-        return
 
-    fresh = [n for n in items if news_id_of(n) > _last_id][:MAX_PER_CYCLE]
-    if not fresh:
-        return
-    now, batch = int(time.time()), []
-    for n in fresh:
-        title = clip(n.get("Title"))
-        key, epoch = normalize_title(title), epoch_of(n)
-        FEED_LAG.append(max(0, now - epoch))
-        if not title or key in _titles or now - epoch > MAX_AGE_SECONDS:
-            continue                    # 같은 기사가 시각만 바뀌어 다시 올라오기도 한다
-        _titles[key] = now
-        if is_link_only_post(n) or _NOISE.search(title):
-            print("거름:", title[:70])
+    now, batch, skipped = int(time.time()), {}, False
+    for n in items:
+        nid, title, epoch = news_id_of(n), clip(n.get("Title")), epoch_of(n)
+        key = normalize_title(title)
+        if _handled.has(nid, key) or key in batch:   # 같은 기사가 시각만 바뀌어 다시 올라오기도 한다
             continue
-        batch.append({"nid": news_id_of(n), "key": key, "title": title, "epoch": epoch,
-                      "critical": is_critical(n.get("Level"))})
-
-    last = news_id_of(fresh[-1])
+        if len(batch) == MAX_PER_CYCLE:
+            break
+        FEED_LAG.append(max(0, now - epoch))
+        noise = is_link_only_post(n) or _NOISE.search(title)
+        if not title or noise or now - epoch > MAX_AGE_SECONDS:
+            if noise:
+                print("거름:", title[:70])
+            _handled.add(nid, key)
+            skipped = True
+            continue
+        batch[key] = {"nid": nid, "key": key, "title": title, "epoch": epoch,
+                      "critical": is_critical(n.get("Level"))}
+    if skipped:
+        _handled.save()
     if batch:
         t0 = time.time()
-        done = deliver(os.environ["TELEGRAM_BOT_TOKEN"], batch)
-        if done != batch[-1]["nid"]:
-            last = done or _last_id     # 중간에 멈췄다. 못 보낸 것부터 다시
-        print("뉴스 %d건 %.1f초 (기준 NewsID %s)" % (len(batch), time.time() - t0, last))
-    set_last_id(last)
-    save_titles()
-    write_heartbeat()
+        deliver(os.environ["TELEGRAM_BOT_TOKEN"], list(batch.values()))
+        print("뉴스 %d건 %.1f초 (최신 NewsID %s)" % (len(batch), time.time() - t0, _hb["latest"]))
+        write_heartbeat()
 
 
 # ---------------------------------------------------------------- 장애 감시
@@ -397,16 +357,10 @@ def note_result(err=None):
 def note_gap(token):
     """오래 멎었다가 다시 시작했으면 채널에 알린다. 러너 하나가 죽은 정도면 몇 분 안에
     이어받으므로, 여기까지 오는 건 둘 다 죽었거나 깃허브 자체가 멎었을 때다."""
-    try:
-        with open(HEARTBEAT_FILE, encoding="utf-8") as f:
-            beat = datetime.strptime(f.read(20), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-    except (OSError, ValueError):
-        return
-    gap = time.time() - beat.timestamp()
-    if gap >= GAP_ALERT_SECONDS:
+    gap = botlib.minutes_since(HEARTBEAT_FILE)
+    if gap >= GAP_ALERT_MINUTES:
         write_heartbeat()               # 먼저 적어야 다시 떠도 또 알리지 않는다
-        send_telegram(token, CHAT_ID, "⚠️ 뉴스 릴레이가 %d분 동안 멎었다가 다시 시작했습니다."
-                      % (gap // 60))
+        send_telegram(token, CHAT_ID, "⚠️ 뉴스 릴레이가 %d분 동안 멎었다가 다시 시작했습니다." % gap)
 
 
 # ---------------------------------------------------------------- 실행
