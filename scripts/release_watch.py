@@ -35,12 +35,15 @@
 #   것이므로 원문 숫자를 그대로 즉시 보낸다. 한국어 해설은 뒤이어 오는
 #   파이낸셜주스 헤드라인이 채워 준다.
 import csv
+import email.utils
 import io
 import json
 import os
 import re
 import time
 import urllib.request
+from datetime import datetime
+from zoneinfo import ZoneInfo
 import gzip
 import html as html_mod
 
@@ -146,6 +149,36 @@ _EN_MONTH = {"january": "1월", "february": "2월", "march": "3월", "april": "4
 _DOWN_RE = re.compile(r"declin|decreas|fell|fall|drop|down|lower", re.I)
 
 
+# 원문이 쓰는 증감 동사. 한 곳에 모은다 — 지표마다 따로 적어 뒀다가 CPI 에만
+# 'decreased' 가 빠져, 12/10 에 전월 -0.1% 대신 뒤 문장의 전년 3.7% 를 전월로 보냈다.
+_VERB = (r"(increased|decreased|declined|rose|fell|advanced|climbed|dropped|"
+         r"edged up|edged down|moved up|moved down|ticked up|ticked down|"
+         r"was unchanged|was little changed|changed little)")
+_VERB_PCT = _VERB + r"(?:\s+(?:by\s+)?([\d.]+)\s+percent)?"
+
+
+def _pct(m):
+    """_VERB_PCT 매치 -> '+0.3%'. 숫자가 없으면 '무변동' 표현일 때만 0.0%."""
+    if not m:
+        return None
+    if m.group(2):
+        return _signed(m.group(1), m.group(2))
+    return "0.0%" if re.search(r"unchanged|little", m.group(1), re.I) else None
+
+
+FRESH_SECONDS = 2 * 86400
+
+
+def _is_fresh(item):
+    """RSS 항목이 최근 이틀 안에 나온 것인지. 새 발표 제목이 바뀌거나 피드에서
+    빠지면 그 아래 몇 달 전 항목이 잡힌다(11/25 GDP 를 2025년 4분기 값으로 보냄)."""
+    try:
+        t = email.utils.parsedate_to_datetime(_tag(item, "pubDate")).timestamp()
+    except Exception:
+        return False
+    return time.time() - t < FRESH_SECONDS
+
+
 def _signed(direction, num):
     sign = "-" if _DOWN_RE.search(direction or "") else "+"
     return "%s%s%%" % (sign, num)
@@ -209,21 +242,20 @@ def fetch_cpi():
         return None
     t = to_text(http_get("https://www.bls.gov/news.release/cpi.nr0.htm", ua))
     items = []
-    # "N percent" 는 선택적. 무변동 달은 "was unchanged in July" 처럼 percent 가 없다.
-    mom = re.search(r"CPI-U\)?\s+(increased|declined|rose|fell|edged up|edged down|"
-                    r"was unchanged|changed little)(?:\s+([\d.]+)\s+percent)?", t, re.I)
-    month = ""
-    if mom:
-        month = _month_ko(t, mom.group(0))
-        val = "0.0%" if mom.group(2) is None else _signed(mom.group(1), mom.group(2))
-        items.append(_item("mom", "전월", val))
-    core = re.search(r"less food and energy (rose|increased|declined|fell|was unchanged)"
-                     r"(?:\s+([\d.]+)\s+percent)?", t, re.I)
-    if core:
-        items.append(_item("core", "근원", "0.0%" if core.group(2) is None
-                           else _signed(core.group(1), core.group(2))))
-    yoy = re.search(r"all items index (rose|increased|declined|fell)\s+([\d.]+)\s+percent"
-                    r"[^.]*?12 months", t, re.I)
+    # 전월은 반드시 첫 문장(...All Urban Consumers (CPI-U) <동사>)에서만 읽는다. 뒤쪽의
+    # CPI-U 는 전년 수치라, 못 읽었을 때 거기로 흘러가면 틀린 숫자가 나간다.
+    lead = re.search(r"All Urban Consumers\s*\(CPI-U\)\s+", t, re.I)
+    mom = re.match(_VERB_PCT, t[lead.end():], re.I) if lead else None
+    month = _month_ko(t, "All Urban Consumers")
+    if _pct(mom):
+        items.append(_item("mom", "전월", _pct(mom)))
+    else:
+        print("[지표감시] CPI 전월 문장을 못 읽음 — 전월 없이 보냄")
+    core = re.search(r"less food and energy " + _VERB_PCT, t, re.I)
+    if _pct(core):
+        items.append(_item("core", "근원", _pct(core)))
+    yoy = re.search(r"all items index " + _VERB + r"\s+([\d.]+)\s+percent[^.]*?12 months", t, re.I) \
+        or re.search(r"last 12 months, the all items index " + _VERB + r"\s+([\d.]+)\s+percent", t, re.I)
     if yoy:
         items.append(_item("yoy", "전년", _signed(yoy.group(1), yoy.group(2))))
     if not items:
@@ -253,8 +285,7 @@ def fetch_empsit():
         if paren:
             nfp_val = paren.group(1)
         else:
-            by = re.search(r"(increased|rose|declined|fell|edged up|edged down|"
-                           r"was little changed|changed little)\s+by\s+([\d,]+)", seg, re.I)
+            by = re.search(_VERB + r"\s+by\s+([\d,]+)", seg, re.I)
             if by:
                 nfp_val = _signed_num(by.group(1), by.group(2))
     month = _month_ko(t, "nonfarm payroll") if nfp_val else ""
@@ -289,22 +320,22 @@ def fetch_pce():
             page = to_text(http_get(link, BROWSER_UA))
             # 헤드라인 전월: "From the preceding month, the PCE price index ... X percent"
             head = re.search(r"preceding month, the PCE price index[^.]*?"
-                             r"(increased|decreased|rose|declined)\s+([\d.]+)\s+percent", page, re.I)
+                             + _VERB + r"\s+([\d.]+)\s+percent", page, re.I)
             if head:
                 items.append(_item("mom", "전월", _signed(head.group(1), head.group(2))))
             # 근원(전월): "Excluding food and energy, the PCE price index ... X percent" 의 첫 등장
             core = re.search(r"[Ee]xcluding food and energy,? the PCE price index "
-                             r"(increased|decreased|rose|declined)\s+([\d.]+)\s+percent", page, re.I)
+                             + _VERB + r"\s+([\d.]+)\s+percent", page, re.I)
             if core:
                 items.append(_item("core", "근원", _signed(core.group(1), core.group(2))))
             # 헤드라인 전년: "From the same month one year ago, the PCE price index ... X percent"
             yoy = re.search(r"one year ago, the PCE price index[^.]*?"
-                            r"(increased|decreased|rose|declined)\s+([\d.]+)\s+percent", page, re.I)
+                            + _VERB + r"\s+([\d.]+)\s+percent", page, re.I)
             if yoy:
                 items.append(_item("yoy", "전년", _signed(yoy.group(1), yoy.group(2))))
                 # 근원 전년: 전년 문장 바로 뒤의 "Excluding food and energy ..." (시장이 가장 보는 값)
                 cy = re.search(r"[Ee]xcluding food and energy,? the PCE price index "
-                               r"(increased|decreased|rose|declined)\s+([\d.]+)\s+percent",
+                               + _VERB + r"\s+([\d.]+)\s+percent",
                                page[yoy.end():])
                 if cy:
                     items.append(_item("core_yoy", "근원 전년", _signed(cy.group(1), cy.group(2))))
@@ -319,9 +350,11 @@ def fetch_pce():
                 if i != -1:
                     cut = min(cut, i)
             desc = desc[:cut].strip()
-            return title, {"month": month,
-                           "items": [_item("plain", "", desc[:500] if desc else title)]}
-        return _fp(month, items), {"month": month, "items": items}
+            # partial: 발표 직후 본문이 아직 404 일 수 있다(11/25 실제). 1분까지 다시 읽는다.
+            d = {"month": month, "partial": True,
+                 "items": [_item("plain", "", desc[:500] if desc else title)]}
+            return title, d if _is_fresh(it) else None
+        return _fp(month, items), {"month": month, "items": items} if _is_fresh(it) else None
     return None
 
 
@@ -361,16 +394,16 @@ def fetch_fomc():
     return None
 
 
-# EIA 주간 석유재고. 밸런스시트 CSV(키 불필요)를 직접 받아 주간 변화(백만 배럴)를 뽑는다.
-# 헤더의 STUB_1 라벨과 열 위치는 실측으로 확인:
-#   0=라벨, 1=이번주, 2=지난주, 3=Difference(주간 변화) ...
-# FJ 캘린더 Previous(17.423M 등)가 이 Difference 열과 정확히 일치함을 확인했다.
-_EIA_URL = "https://ir.eia.gov/wpsr/table1.csv"
-_EIA_ROWS = [
-    ("Commercial (Excluding SPR)", "crude", "원유"),
-    ("Total Motor Gasoline", "gasoline", "휘발유"),
-    ("Distillate Fuel Oil", "distillate", "증류유"),
-]
+# EIA 주간 석유재고(WPSR). 2026-12-09 개편으로 옛 table1.csv/table1.pdf 가 폐지돼 12/9~23
+# 세 번을 놓쳤다. 새 표1(psw01.2.csv)은 'Change from Prior Week' 행에 주간 변화(천 배럴)가
+# 바로 들어 있다. 12/18 주간 값이 FJ 실제치와 셋 다 일치(0.828/0.877/1.661M).
+#   열: Release_Date, Date, Description, Sourcekey, Frequency, Value, Units, Suppression_Flag
+# EIA 정책: 연락처 없는 봇·초당 여러 번 요청은 차단. 그래서 브라우저 UA 대신 저장소 주소를
+# 밝히고 3초 간격(fast_poll)으로만 읽는다.
+_EIA_URL = "https://ir.eia.gov/wpsr/psw01.2.csv"
+_EIA_UA = "market-alert-relay/1.0 (+https://github.com/dragon-cyber11/market-alert-relay)"
+_EIA_ROWS = [("WCESTUS1", "crude", "원유"), ("WGTSTUS1", "gasoline", "휘발유"),
+             ("WDISTUS1", "distillate", "증류유")]
 
 
 def _mb(diff):
@@ -382,21 +415,8 @@ def _mb(diff):
     return "%s%.1fM" % ("+" if r > 0 else "-", abs(r))
 
 
-_EIA_PDF_URL = "https://www.eia.gov/petroleum/supply/weekly/pdf/table1.pdf"
-# pdf_text() 는 공백을 하나로 합친 한 줄 텍스트를 준다. 라벨 뒤 각주 번호(1,3)와
-# 점선을 건너뛰고 숫자 세 개(이번주, 지난주, Difference=주간 변화)를 읽는다:
-#   'Commercial (Excluding SPR)1 ..... 410.6 412.5 -1.9 -0.5 ...'
-_EIA_NUM = r"(-?[\d,]+\.\d)"
-
-
-def _eia_pdf_row(text, label):
-    m = re.search(re.escape(label) + r"\d*\s*\.{2,}\s*" + r"\s+".join([_EIA_NUM] * 3), text)
-    return float(m.group(3).replace(",", "")) if m else None
-
-
 def _eia_result(week, diffs):
-    """두 경로(CSV/PDF)가 똑같은 지문을 만들도록 한 곳에서 조립한다.
-    week 는 'M/D/YY' 로 통일 — 표기가 다르면 같은 주를 새 발표로 오판한다."""
+    """week 는 'M/D/YY'. 지문 형식을 바꾸면 저장된 기준과 달라져 새 발표로 오판한다."""
     items = [_item(kind, ko, _mb(diffs[kind]))
              for _label, kind, ko in _EIA_ROWS if kind in diffs]
     if not items:
@@ -407,55 +427,21 @@ def _eia_result(week, diffs):
     return fingerprint, {"month": "%s 주간" % week_label if week_label else "", "items": items}
 
 
-def _fetch_eia_csv():
-    body = http_get(_EIA_URL, BROWSER_UA)
-    rows = [r for r in csv.reader(io.StringIO(body)) if r]
-    if not rows:
-        return None
-    header = rows[0]
-    week = (header[1].strip() if len(header) > 1 else "")   # 예: 8/7/26
-    by_label = {r[0].strip(): r for r in rows}
-    diffs = {}
-    for label, kind, _ko in _EIA_ROWS:
-        r = by_label.get(label)
-        if not r or len(r) < 4:
-            continue
-        try:
-            diffs[kind] = float(r[3].replace(",", ""))
-        except ValueError:
-            continue
-    return _eia_result(week, diffs)
-
-
-def _fetch_eia_pdf():
-    raw, _ = http_get_bytes(_EIA_PDF_URL, BROWSER_UA)
-    text = pdf_text(raw)
-    if not text:
-        return None
-    m = re.search(r"Week Ending (\d{1,2})/(\d{1,2})/(\d{4})", text)
-    if not m:
-        return None
-    week = "%d/%d/%s" % (int(m.group(1)), int(m.group(2)), m.group(3)[2:])  # CSV 표기와 동일
-    diffs = {}
-    for label, kind, _ko in _EIA_ROWS:
-        v = _eia_pdf_row(text, label)   # 표1(재고)이 먼저 나오므로 첫 일치가 맞다
-        if v is not None:
-            diffs[kind] = v
-    return _eia_result(week, diffs)
-
-
 def fetch_eia():
-    """주간 석유재고. ir.eia.gov CSV 가 1순위, 막히면 www.eia.gov 의 같은 표 PDF.
-
-    [실측] ir.eia.gov(Amazon S3)는 발표일 발표 시간대에 GitHub 러너 IP 를 403 으로
-    막았다(10/21·10/28 모두 발표 30분 전부터 끝까지 90회 전부 403 -> 기준을 못 잡아
-    알림 0건). 평소(주말)엔 같은 러너에서 200. www.eia.gov 는 다른 호스트다.
-    두 경로 모두 같은 지문 형식이라 기준과 발표 후 출처가 달라도 오판하지 않는다."""
-    try:
-        return _fetch_eia_csv()
-    except Exception as e:
-        print("[지표감시] eia CSV 실패(%s) -> PDF 로" % repr(e)[:60])
-    return _fetch_eia_pdf()
+    keys = {key: kind for key, kind, _ko in _EIA_ROWS}
+    diffs, week, released = {}, "", ""
+    for row in csv.DictReader(io.StringIO(http_get(_EIA_URL, _EIA_UA))):
+        kind = keys.get(row.get("Sourcekey"))
+        if kind and row.get("Frequency") == "Change from Prior Week" and row.get("Value"):
+            diffs[kind] = float(row["Value"]) / 1000.0
+            week, released = row["Date"], row["Release_Date"]
+    if not diffs:
+        return None
+    y, m, d = week.split("-")
+    got = _eia_result("%d/%d/%s" % (int(m), int(d), y[2:]), diffs)
+    today = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
+    # 파일에 발표일이 적혀 있다. 오늘 것이 아니면 기준으로만 쓰고 보내지 않는다.
+    return got if released == today or not got else (got[0], None)
 
 
 def fetch_ppi():
@@ -465,21 +451,14 @@ def fetch_ppi():
         return None
     t = to_text(http_get("https://www.bls.gov/news.release/ppi.nr0.htm", ua))
     items = []
-    # "N percent" 는 선택적. 무변동 달은 "was unchanged in July" 처럼 percent 가 없다.
-    mom = re.search(r"Producer Price Index for final demand\s+(was unchanged|increased|"
-                    r"declined|rose|fell|edged up|edged down)(?:\s+([\d.]+)\s+percent)?", t, re.I)
-    month = ""
-    if mom:
-        month = _month_ko(t, mom.group(0))
-        items.append(_item("mom", "전월", "0.0%" if mom.group(2) is None
-                           else _signed(mom.group(1), mom.group(2))))
-    core = re.search(r"final demand less foods,? energy,? and trade services\s+"
-                     r"(increased|declined|rose|fell|was unchanged)(?:\s+([\d.]+)\s+percent)?", t, re.I)
-    if core:
-        items.append(_item("core", "근원", "0.0%" if core.group(2) is None
-                           else _signed(core.group(1), core.group(2))))
-    yoy = re.search(r"final demand (increased|advanced|rose|declined|fell)\s+([\d.]+)\s+percent"
-                    r"[^.]{0,40}?12[ -]month", t, re.I)
+    mom = re.search(r"Producer Price Index for final demand\s+" + _VERB_PCT, t, re.I)
+    month = _month_ko(t, "Producer Price Index for final demand")
+    if _pct(mom):
+        items.append(_item("mom", "전월", _pct(mom)))
+    core = re.search(r"final demand less foods,? energy,? and trade services\s+" + _VERB_PCT, t, re.I)
+    if _pct(core):
+        items.append(_item("core", "근원", _pct(core)))
+    yoy = re.search(r"final demand " + _VERB + r"\s+([\d.]+)\s+percent[^.]{0,40}?12[ -]month", t, re.I)
     if yoy:
         items.append(_item("yoy", "전년", _signed(yoy.group(1), yoy.group(2))))
     if not items:
@@ -500,16 +479,19 @@ def fetch_gdp():
     body = http_get("https://apps.bea.gov/rss/rss.xml", BROWSER_UA)
     for it in _rss_items(body):
         title = _tag(it, "title")
-        if not re.match(r"GDP \(.*Estimate", title, re.I):     # 전국 분기 GDP 만
+        # 전국 분기 GDP 만. 쉼표가 붙기도 한다: "GDP, (Third Estimate), Industries, ..." (12/23 실제)
+        if not re.match(r"GDP,?\s*\([^)]*Estimate\)", title, re.I):
             continue
         desc = _tag(it, "description")
-        m = re.search(r"(increased|decreased)\s+at an annual rate of\s+([\d.]+)\s+percent",
+        m = re.search(_VERB + r"\s+at an annual rate of\s+([\d.]+)\s+percent",
                       desc, re.I)
         if not m:
             continue
         q = re.search(r"(\d)(?:st|nd|rd|th)\s+Quarter", title, re.I)
         est = next((ko for k, ko in _GDP_EST if k in title.lower()), "")
         label = " ".join(x for x in ["%s분기" % q.group(1) if q else "", est] if x)
+        if not _is_fresh(it):
+            return "%s|%s" % (title, m.group(2)), None      # 기준용. 옛 발표는 보내지 않는다
         return "%s|%s" % (title, m.group(2)), {
             "month": label, "items": [_item("gdp", "성장률(연율)", _signed(m.group(1), m.group(2)))]}
     return None
@@ -682,7 +664,10 @@ def fetch_boj():
     for it in _rss_items(body):
         link = _tag(it, "link").replace("http://", "https://", 1)
         # 결정문은 제목이 회의마다 달라서(동결/변경) 주소 형식으로 고른다: .../mpr_2026/k260918a.pdf
-        if re.search(r"/mopo/mpmdeci/mpr_\d{4}/k\d{6}a\.pdf$", link):
+        # 12/18 엔 참고자료(k261218b)만 남고 결정문(…a)은 목록에서 사라졌다. 같은 날짜의
+        # 어느 문서든 보이면 결정문 주소(…a)로 바꿔 읽는다. 아직 없으면 404 -> 다시 시도.
+        if re.search(r"/mopo/mpmdeci/mpr_\d{4}/k\d{6}[a-z]\.pdf$", link):
+            link = re.sub(r"[a-z]\.pdf$", "a.pdf", link)
             return link, _cached_doc(link, _parse_boj)
     return NO_DOC, None
 
@@ -749,7 +734,7 @@ WATCHERS = [
      "fetch": fetch_fomc},
     {"key": "eia",    "label": "🛢️ EIA 석유재고",
      "cc": "US", "pattern": r"EIA (Crude|Gasoline|Distillate)[^,]*Invent",
-     "fetch": fetch_eia},
+     "fetch": fetch_eia, "dated": True, "fast_poll": 3},
     {"key": "ppi",    "label": "🇺🇸 미국 PPI",
      "cc": "US", "pattern": r"\bPPI\b|producer price", "fetch": fetch_ppi},
     {"key": "gdp",    "label": "🇺🇸 미국 GDP",
@@ -827,7 +812,7 @@ def due_to_poll(key, now_epoch, seconds_since_release, watcher=None, has_base=Fa
         gap = (watcher.get("slow_poll", SLOW_POLL_SECONDS)
                if has_base and watcher.get("early") else PRE_POLL_SECONDS)
     elif seconds_since_release <= FAST_WINDOW_SECONDS:
-        gap = FAST_POLL_SECONDS
+        gap = watcher.get("fast_poll", FAST_POLL_SECONDS)
     else:
         gap = watcher.get("slow_poll", SLOW_POLL_SECONDS)
     return now_epoch - _last_poll.get(key, 0) >= gap
@@ -936,6 +921,8 @@ def tick(bot_token, cal_events, now_epoch=None, send=None):
             got = w["fetch"]()
         except Exception as e:
             print("[지표감시] %s 수집 실패: %s" % (w["key"], repr(e)[:120]))
+            if getattr(e, "code", None) == 403:
+                _last_poll[w["key"]] = now_epoch + 5     # 거절한 곳을 1초마다 두드리지 않는다
             continue
         if not got:
             continue
@@ -950,13 +937,15 @@ def tick(bot_token, cal_events, now_epoch=None, send=None):
 
         # 기준을 못 잡은 채로 발표 시각을 넘겼으면(릴레이가 그 사이 죽어 있었음)
         # 지금 내용이 새 것인지 판단할 수 없다. 오발송보다 침묵이 낫다.
-        if slot.get("baseline_for") != event_id:
+        # dated: 원문에 발표일이 적혀 있어 기준 없이도 새 것인지 안다(EIA 는 발표 전 30분간
+        # 파일을 막아 둘 때가 있어 기준을 못 잡는다).
+        if slot.get("baseline_for") != event_id and not w.get("dated"):
             continue
         if fingerprint == slot.get("baseline") or detail is None:
             continue
         # 새 발표는 감지됐지만 본문을 아직 못 읽었다(10/28 FOMC·10/30 BOJ 가 링크만
         # 나간 원인). 1분까지는 다음 확인 때 다시 읽고, 그래도 안 되면 링크라도 보낸다.
-        if _link_only(detail) and since < LINK_ONLY_GRACE_SECONDS:
+        if (_link_only(detail) or detail.get("partial")) and since < LINK_ONLY_GRACE_SECONDS:
             continue
 
         msg = build_message(w["label"], detail, events)
