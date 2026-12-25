@@ -42,7 +42,7 @@ case "$*" in
   *jobs*) cat "$BOX/open_jobs" 2>/dev/null ;;
   *.state) cat "$BOX/disabled" 2>/dev/null || echo active ;;
   */enable) rm "$BOX/disabled" ;;
-  "workflow run"*) [ ! -e "$BOX/disabled" ] || exit 1 ;;
+  "workflow run"*) [ ! -e "$BOX/slow" ] || sleep 4; [ ! -e "$BOX/disabled" ] || exit 1 ;;
 esac
 exit 0
 """
@@ -207,8 +207,10 @@ class Seats(unittest.TestCase):
 
     def test_handover(self):
         """시간이 다 되면 다음 실행을 걸고 끝나고, 다음 실행은 이어서 보낸다. 상태는 커밋 하나뿐."""
+        self.flag("slow")                  # 다음 실행을 거는 데 오래 걸려도 하던 일은 멈추지 않는다
         a, b = self.start(1, seconds=14, chunk=4), self.start(2, seconds=14, chunk=4)
         self.assertEqual((a.wait(30), b.wait(30)), (0, 0))
+        self.assertLess(max(t - self.t0 - i * 0.5 for i, _s, t in self.sent() if i > 5), 3)
         self.assertEqual(self.gh_log().count("workflow run relay.yml --ref main"), 1)
         self.assertNotIn("force-cancel", self.gh_log())
         ended = time.time()
