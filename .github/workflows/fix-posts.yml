@@ -1,0 +1,31 @@
+name: fix-posts
+# 일회성: 틀린 숫자로 나간 지표 글 두 개를 제자리에서 수정한다(새 글 없음). 실행 뒤 삭제.
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys, urllib.error, urllib.request
+          POSTS = {
+              30998: "🚨 🇺🇸 미국 CPI (11월)\n전월 -0.1% (예상 -0.1%·이전 0.4%)\n근원 +0.2% (예상 0.2%·이전 0.3%)\n전년 +3.7% (예상 3.7%·이전 -)\n#속보",
+              27661: "🚨 🇺🇸 미국 GDP (3분기 잠정)\n성장률(연율) +4.3% (예상 3.5%·이전 3.4%)\n#속보",
+          }
+          bad = 0
+          for mid, text in POSTS.items():
+              body = json.dumps({"chat_id": "@haesunking", "message_id": mid, "text": text}).encode()
+              req = urllib.request.Request("https://api.telegram.org/bot%s/editMessageText" % os.environ["TELEGRAM_BOT_TOKEN"],
+                                           data=body, headers={"Content-Type": "application/json"})
+              try:
+                  print(mid, "수정", json.load(urllib.request.urlopen(req, timeout=20)).get("ok"))
+              except urllib.error.HTTPError as e:
+                  bad = 1
+                  print(mid, "실패", e.read().decode()[:200])
+          sys.exit(bad)
+          PY
