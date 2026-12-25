@@ -31,23 +31,29 @@
 #   오인하지 않으려면 이 방식이 필요하다.
 #
 # [속도를 위해 번역하지 않는다]
-#   번역 호출이 0.5초 이상 걸린다. 이 모듈의 존재 이유가 그 시간을 줄이는
-#   것이므로 원문 숫자를 그대로 즉시 보낸다. 한국어 해설은 뒤이어 오는
-#   파이낸셜주스 헤드라인이 채워 준다.
+#   숫자를 고정된 한글 이름표에 끼워 넣기만 한다.
+#
+# [동시에 확인한다]
+#   08:30 ET 처럼 여러 지표가 같은 초에 나오면 지표마다 따로(스레드) 확인한다. 하나가
+#   느려도 나머지가 기다리지 않는다.
 import csv
 import email.utils
+import html as html_mod
 import io
 import json
 import os
 import re
+import threading
 import time
-import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from zoneinfo import ZoneInfo
-import gzip
-import html as html_mod
 
-STATE_FILE = os.path.join(".state", "release_watch.json")
+import botlib
+import calendar_relay as cal
+import financialjuice_relay as fj
+
+STATE_FILE = os.path.join(fj.STATE_DIR, "release_watch.json")
 
 # 발표 몇 초 전부터 baseline(발표 전 원문 지문)을 떠 둘지.
 # [중요] 넉넉히 잡아야 한다. 예전 120초는 너무 좁아서, 발표 순간 뉴스가 몰려
@@ -63,41 +69,35 @@ FAST_WINDOW_SECONDS = 60
 PRE_POLL_SECONDS = 20         # 발표 전 baseline 재시도 간격
 HTTP_TIMEOUT = 8              # 느린 응답에 붙들리면 감시 자체가 늦어짐
 
-BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-              "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
-
-
-_bls_notice_shown = False
+BROWSER_UA = botlib.UA
 
 
 def bls_ua():
     """BLS 는 이메일이 든 UA 만 통과시킨다. 없으면 None -> 해당 감시 비활성.
+    연락처는 일부라도 로그에 남기지 않는다(공개 저장소라 누구나 본다)."""
+    email_addr = (os.environ.get("CONTACT_EMAIL") or "").strip()
+    if "@" in email_addr:
+        return "market-alert-relay/1.0 (%s)" % email_addr
+    _once("CONTACT_EMAIL 시크릿이 없어 CPI/고용/PPI 감시 꺼짐")
 
-    설정 여부를 프로세스당 한 번 로그로 남긴다. 조용히 건너뛰면 CONTACT_EMAIL
-    시크릿을 넣었는지 아닌지 Actions 로그만 보고는 알 수가 없다."""
-    global _bls_notice_shown
-    email = (os.environ.get("CONTACT_EMAIL") or "").strip()
-    ok = "@" in email
-    if not _bls_notice_shown:
-        _bls_notice_shown = True
-        if ok:
-            # 연락처는 일부라도 로그에 남기지 않는다. 공개 저장소라 Actions 로그를
-            # 누구나 볼 수 있다(전에는 앞 두 글자와 도메인을 찍었음).
-            print("[지표감시] CPI/고용 감시 켜짐 (연락처 설정됨)")
-        else:
-            print("[지표감시] CONTACT_EMAIL 이 없어 CPI/고용 감시 꺼짐 "
-                  "(PCE/FOMC 는 정상 동작). 저장소 Secret 에 CONTACT_EMAIL 을 넣으면 켜짐")
-    return "market-alert-relay/1.0 (%s)" % email if ok else None
+
+_noted = set()
+
+
+def _once(msg):
+    if msg not in _noted:
+        _noted.add(msg)
+        print("[지표감시] " + msg)
 
 
 def http_get(url, ua, timeout=HTTP_TIMEOUT):
-    req = urllib.request.Request(url, headers={
-        "User-Agent": ua, "Accept-Encoding": "gzip"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        raw = r.read()
-        if (r.headers.get("Content-Encoding") or "").lower() == "gzip":
-            raw = gzip.decompress(raw)
-    return raw.decode("utf-8", "replace")
+    return botlib.http_request(url, headers={"User-Agent": ua}, timeout=timeout).text
+
+
+def http_get_bytes(url, ua, timeout=HTTP_TIMEOUT, method="GET"):
+    r = botlib.http_request(url, method=method, timeout=timeout, headers={
+        "User-Agent": ua, "Cache-Control": "no-cache"})
+    return r.data, r.headers
 
 
 def to_text(body):
@@ -304,61 +304,75 @@ def fetch_empsit():
     return _fp(month, items), {"month": month, "items": items}
 
 
+_BEA_RSS = "https://apps.bea.gov/rss/rss.xml"
+_bea = {"at": 0.0, "body": ""}
+_bea_lock = threading.Lock()
+
+
+def _bea_items():
+    """PCE 와 GDP 는 같은 RSS(94KB)를 본다. 같은 날 나오면 한 번 받아 나눠 쓴다."""
+    with _bea_lock:
+        now = time.time()
+        if now - _bea["at"] > 0.8:
+            _bea["body"], _bea["at"] = http_get(_BEA_RSS, BROWSER_UA), now
+        return _rss_items(_bea["body"])
+
+
+_PCE_NUM = _VERB + r"\s+([\d.]+)\s+percent"
+
+
+def _parse_pce(link):
+    page = to_text(http_get(link, BROWSER_UA))
+    items = []
+
+    def add(kind, label, m):
+        if m:
+            items.append(_item(kind, label, _signed(m.group(1), m.group(2))))
+    core = r"[Ee]xcluding food and energy,? the PCE price index " + _PCE_NUM
+    add("mom", "전월", re.search(r"preceding month, the PCE price index[^.]*?" + _PCE_NUM, page, re.I))
+    add("core", "근원", re.search(core, page, re.I))
+    yoy = re.search(r"one year ago, the PCE price index[^.]*?" + _PCE_NUM, page, re.I)
+    add("yoy", "전년", yoy)
+    if yoy:       # 근원 전년은 전년 문장 바로 뒤의 "Excluding food and energy ..."
+        add("core_yoy", "근원 전년", re.search(core, page[yoy.end():], re.I))
+    return {"items": items, "partial": not items}
+
+
 def fetch_pce():
-    # RSS 설명에는 '지출'만 있고 시장이 보는 '물가지수'가 없다. 물가지수는
-    # 링크된 본문 페이지에 있어서, 발표가 감지되면 그 페이지를 한 번 더 받는다.
-    body = http_get("https://apps.bea.gov/rss/rss.xml", BROWSER_UA)
-    for it in _rss_items(body):
+    # RSS 설명에는 '지출'만 있고 시장이 보는 '물가지수'는 링크된 본문에 있다.
+    for it in _bea_items():
         title = _tag(it, "title")
         if "Personal Income and Outlays" not in title:
             continue
-        link = _tag(it, "link")
         mm = re.search(r"Personal Income and Outlays,\s*([A-Z][a-z]+)", title)
         month = _EN_MONTH.get(mm.group(1).lower(), "") if mm else ""
-        items = []
         try:
-            page = to_text(http_get(link, BROWSER_UA))
-            # 헤드라인 전월: "From the preceding month, the PCE price index ... X percent"
-            head = re.search(r"preceding month, the PCE price index[^.]*?"
-                             + _VERB + r"\s+([\d.]+)\s+percent", page, re.I)
-            if head:
-                items.append(_item("mom", "전월", _signed(head.group(1), head.group(2))))
-            # 근원(전월): "Excluding food and energy, the PCE price index ... X percent" 의 첫 등장
-            core = re.search(r"[Ee]xcluding food and energy,? the PCE price index "
-                             + _VERB + r"\s+([\d.]+)\s+percent", page, re.I)
-            if core:
-                items.append(_item("core", "근원", _signed(core.group(1), core.group(2))))
-            # 헤드라인 전년: "From the same month one year ago, the PCE price index ... X percent"
-            yoy = re.search(r"one year ago, the PCE price index[^.]*?"
-                            + _VERB + r"\s+([\d.]+)\s+percent", page, re.I)
-            if yoy:
-                items.append(_item("yoy", "전년", _signed(yoy.group(1), yoy.group(2))))
-                # 근원 전년: 전년 문장 바로 뒤의 "Excluding food and energy ..." (시장이 가장 보는 값)
-                cy = re.search(r"[Ee]xcluding food and energy,? the PCE price index "
-                               + _VERB + r"\s+([\d.]+)\s+percent",
-                               page[yoy.end():])
-                if cy:
-                    items.append(_item("core_yoy", "근원 전년", _signed(cy.group(1), cy.group(2))))
+            items = _cached_doc(_tag(it, "link"), _parse_pce)["items"]
         except Exception as e:
             print("[지표감시] PCE 본문 실패:", repr(e)[:120])
-        if not items:
-            # 물가지수를 못 뽑으면 RSS 설명(지출)이라도 정리해 보냄
-            desc = _tag(it, "description")
-            cut = len(desc)
-            for marker in ("<!--", "Full Text"):
-                i = desc.find(marker)
-                if i != -1:
-                    cut = min(cut, i)
-            desc = desc[:cut].strip()
-            # partial: 발표 직후 본문이 아직 404 일 수 있다(11/25 실제). 1분까지 다시 읽는다.
-            d = {"month": month, "partial": True,
-                 "items": [_item("plain", "", desc[:500] if desc else title)]}
-            return title, d if _is_fresh(it) else None
-        return _fp(month, items), {"month": month, "items": items} if _is_fresh(it) else None
+            items = []
+        if items:
+            fp, d = _fp(month, items), {"month": month, "items": items}
+        else:
+            # 발표 직후엔 본문이 아직 404 일 수 있다(11/25 실제). 1분까지 다시 읽고(partial),
+            # 그래도 안 되면 RSS 설명(소득·지출 문장)이라도 보낸다.
+            desc = re.split(r"<!--|Full Text", _tag(it, "description"))[0].strip()
+            fp, d = title, {"month": month, "partial": True,
+                            "items": [_item("plain", "", desc[:500] or title)]}
+        return fp, d if _is_fresh(it) else None
     return None
 
 
 _FOMC_ACTION = [(r"maintain", "동결"), (r"lower", "인하"), (r"raise", "인상")]
+
+
+def _parse_fomc(link):
+    t = to_text(http_get(link, BROWSER_UA))
+    rng = _fomc_range(t)
+    m = re.search(r"decided to (maintain|lower|raise)", t, re.I)
+    action = next((ko for pat, ko in _FOMC_ACTION if m and re.match(pat, m.group(1), re.I)), "")
+    value = " · ".join(x for x in (action, "목표범위 %s" % rng if rng else "") if x)
+    return {"month": "", "items": [_item("plain", "", value or link)]}
 
 
 def fetch_fomc():
@@ -366,31 +380,12 @@ def fetch_fomc():
     for it in _rss_items(body):
         if _tag(it, "title") != "Federal Reserve issues FOMC statement":
             continue
-        link = _tag(it, "link")
-        value = ""              # 파싱 성공 시 결정 요약
-        fingerprint = link      # 성명 URL 은 회의마다 달라 지문으로 안전
+        link = _tag(it, "link")          # 성명 주소는 회의마다 달라 지문으로 쓴다
         try:
-            t = to_text(http_get(link, BROWSER_UA))
-            rng = _fomc_range(t)
-            action = ""
-            m = re.search(r"decided to (maintain|lower|raise)", t, re.I)
-            if m:
-                for pat, ko in _FOMC_ACTION:
-                    if re.match(pat, m.group(1), re.I):
-                        action = ko
-                        break
-            if action and rng:
-                value = "%s · 목표범위 %s" % (action, rng)
-            elif rng:
-                value = "목표범위 %s" % rng
-            elif action:
-                value = action
+            return link, _cached_doc(link, _parse_fomc)
         except Exception as e:
             print("[지표감시] FOMC 본문 실패:", repr(e)[:120])
-        # 파싱에 성공하면 결정 요약만 깔끔하게 보낸다(다른 지표처럼 숫자만).
-        # 파싱에 실패해 요약이 없을 때만, 그거라도 있으라고 링크를 남긴다.
-        items = [_item("plain", "", value or link)]
-        return fingerprint, {"month": "", "items": items}
+            return link, {"month": "", "items": [_item("plain", "", link)]}
     return None
 
 
@@ -476,8 +471,7 @@ _GDP_EST = [("advance", "속보"), ("second", "잠정"), ("third", "확정")]
 
 
 def fetch_gdp():
-    body = http_get("https://apps.bea.gov/rss/rss.xml", BROWSER_UA)
-    for it in _rss_items(body):
+    for it in _bea_items():
         title = _tag(it, "title")
         # 전국 분기 GDP 만. 쉼표가 붙기도 한다: "GDP, (Third Estimate), Industries, ..." (12/23 실제)
         if not re.match(r"GDP,?\s*\([^)]*Estimate\)", title, re.I):
@@ -502,27 +496,14 @@ def fetch_gdp():
 # DOL 실업수당과 BOJ 성명은 PDF 로만 나온다. BOJ 는 글자를 폰트 코드표로 감싸 둬서
 # 직접 풀기엔 손이 많이 가므로 순수 파이썬 라이브러리 pypdf 를 쓴다(워크플로에서 설치).
 # 없으면 이 두 감시만 꺼지고 나머지는 그대로 돈다.
-_pdf_notice_shown = False
-
-
 def pdf_text(raw):
-    global _pdf_notice_shown
     try:
         import pypdf
     except ImportError:
-        if not _pdf_notice_shown:
-            _pdf_notice_shown = True
-            print("[지표감시] pypdf 가 없어 실업수당/BOJ 감시 꺼짐")
+        _once("pypdf 가 없어 실업수당/BOJ 감시 꺼짐")
         return None
     reader = pypdf.PdfReader(io.BytesIO(raw))
     return re.sub(r"\s+", " ", " ".join(p.extract_text() or "" for p in reader.pages[:2]))
-
-
-def http_get_bytes(url, ua, timeout=HTTP_TIMEOUT, method="GET"):
-    req = urllib.request.Request(url, method=method, headers={
-        "User-Agent": ua, "Cache-Control": "no-cache"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read(), r.headers
 
 
 def _bust(url):
@@ -538,8 +519,6 @@ def _bust(url):
 _DOL_URL = "https://www.dol.gov/ui/data.pdf"
 
 
-def _dol_ua():
-    return bls_ua() or "Python-urllib/3"
 _claims_cache = {}      # Last-Modified -> (지문, detail)
 
 
@@ -550,11 +529,12 @@ def _k(n):
 
 
 def fetch_claims():
-    _, hdr = http_get_bytes(_bust(_DOL_URL), _dol_ua(), method="HEAD")
+    ua = bls_ua() or "Python-urllib/3"
+    _, hdr = http_get_bytes(_bust(_DOL_URL), ua, method="HEAD")
     lm = hdr.get("Last-Modified") or ""
     if lm and lm in _claims_cache:
         return _claims_cache[lm]
-    raw, _ = http_get_bytes(_bust(_DOL_URL), _dol_ua(), timeout=15)
+    raw, _ = http_get_bytes(_bust(_DOL_URL), ua, timeout=15)
     t = pdf_text(raw)
     if not t:
         return None
@@ -582,19 +562,22 @@ def fetch_claims():
 # RSS 에는 최근 15건 정도만 있어서 지난 회의 결정문이 이미 밀려나 있을 수 있다.
 # 그럴 땐 "없음" 자체를 기준으로 삼는다(NO_DOC). 그래야 새 결정문이 뜨는 순간 바뀐 것으로 잡힌다.
 NO_DOC = "<none>"
-_doc_cache = {}         # 결정문 링크 -> detail
+_doc_cache = {}         # 결정문·본문 링크 -> detail
 
 
 def _cached_doc(link, parse):
-    if link not in _doc_cache:
+    """본문은 링크당 한 번만 받는다. 발표 직후 몇 초는 문서가 덜 올라와 실패하는데,
+    그런 결과를 기억하면 다음 시도도 똑같이 실패하므로 제대로 읽은 것만 기억한다."""
+    d = _doc_cache.get(link)
+    if d is None:
         d = parse(link)
-        # 본문을 못 읽어 링크만 남은 결과는 캐시하지 않는다. 발표 직후 몇 초는
-        # 문서가 아직 안 올라와 실패하는데, 그걸 캐시하면 다음 시도도 링크만 나간다.
-        if _link_only(d):
-            return d
-        _doc_cache.clear()
-        _doc_cache[link] = d
-    return _doc_cache[link]
+        if not _incomplete(d):
+            _doc_cache[link] = d
+    return d
+
+
+def _incomplete(detail):
+    return bool(detail.get("partial")) or _link_only(detail)
 
 
 def _link_only(detail):
@@ -603,8 +586,8 @@ def _link_only(detail):
                                str(i.get("value", "")).startswith("http") for i in items)
 
 
-# 본문 파싱이 실패해 링크만 있을 때, 발표 후 이 시간까지는 보내지 않고 다시 시도한다.
-LINK_ONLY_GRACE_SECONDS = 60
+# 새 발표를 봤지만 본문을 못 읽었을 때, 이 시간까지는 보내지 않고 다시 읽는다.
+INCOMPLETE_GRACE_SECONDS = 60
 
 
 _ECB_ACTION = {"raise": "인상", "increase": "인상", "lower": "인하", "reduce": "인하",
@@ -755,67 +738,72 @@ WATCHERS = [
      "early": True, "slow_poll": 3},
 ]
 
-_last_poll = {}     # key -> 마지막 확인 시각
+_pool = ThreadPoolExecutor(8, thread_name_prefix="지표")
+_lock = threading.Lock()     # 상태 파일은 여러 감시가 함께 쓴다
+_running = set()             # 확인 중인 감시. 끝나기 전에 또 시작하지 않는다
+_last_poll = {}              # key -> 마지막 확인 시각
+_first_seen = {}             # (key, 지문) -> 새 발표를 처음 본 시각
+_plan = (None, [])           # (일정 목록, [(감시, 발표시각, [일정, ...]), ...])
 
 
 def load_state():
-    try:
-        with open(STATE_FILE) as f:
-            d = json.load(f)
-        return d if isinstance(d, dict) else {}
-    except Exception:
-        return {}
+    return fj.load_json(STATE_FILE)
 
 
-def save_state(state):
-    os.makedirs(".state", exist_ok=True)
-    tmp = STATE_FILE + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(state, f, ensure_ascii=False)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, STATE_FILE)
+def save_slot(key, slot):
+    with _lock:
+        state = load_state()
+        state[key] = slot
+        fj.atomic_write(STATE_FILE, json.dumps(state, ensure_ascii=False))
 
 
-def armed_events(watcher, cal_events, now_epoch):
-    """지금 노려야 할 지표 일정을 찾는다. 같은 지표의 하위 항목(CPI 전월/근원/
-    전년 등)이 같은 시각에 여러 건 있으므로 그 시각의 것을 모두 모아 돌려준다.
-    없으면 None. 반환: (발표시각, [이벤트...])"""
-    best_t = None
-    group = []
-    for t_utc, e in cal_events:
-        if (e.get("CountryCode") or "") != watcher["cc"]:
-            continue
-        if not re.search(watcher["pattern"], e.get("Title") or "", re.I):
-            continue
-        if watcher.get("exclude") and re.search(watcher["exclude"], e.get("Title") or "", re.I):
-            continue
-        t = t_utc.timestamp()
-        before = watcher.get("arm_before", ARM_BEFORE_SECONDS)
-        after = watcher.get("arm_after", ARM_AFTER_SECONDS)
-        if not (t - before <= now_epoch <= t + after):
-            continue
-        # 가장 이른 발표 시각의 묶음만. 같은 시각의 하위 항목들을 함께 모은다
-        if best_t is None or t < best_t:
-            best_t, group = t, [e]
-        elif abs(t - best_t) < 1:
-            group.append(e)
-    return (best_t, group) if group else None
+def plan(cal_events):
+    """일정을 감시별·발표 시각별로 묶는다. 같은 지표의 하위 항목(CPI 전월/근원/전년)은
+    같은 시각에 여러 건 온다. 일정 목록이 새로 바뀔 때만 다시 계산한다."""
+    global _plan
+    if _plan[0] is not cal_events:
+        bls_ua()                 # 연락처 시크릿이 없으면 발표 때가 아니라 지금 로그로 알린다
+        rows = []
+        for w in WATCHERS:
+            groups = {}
+            for t, e in cal_events:
+                title = e.get("Title") or ""
+                if ((e.get("CountryCode") or "") == w["cc"] and re.search(w["pattern"], title, re.I)
+                        and not (w.get("exclude") and re.search(w["exclude"], title, re.I))):
+                    groups.setdefault(round(t.timestamp()), []).append(e)
+            rows += [(w, t, groups[t]) for t in sorted(groups)]
+        _plan = (cal_events, rows)
+    return _plan[1]
 
 
-def due_to_poll(key, now_epoch, seconds_since_release, watcher=None, has_base=False):
-    watcher = watcher or {}
-    # 발표 전(baseline 확보 단계)에는 느리게. 1초로 두면 출처가 막혀 baseline 이
-    # 계속 실패할 때 30분 창 동안 초당 1회(약 1800회)를 쏴서 차단을 더 굳힌다.
-    # 단 early 감시(BOJ)는 기준을 잡은 뒤엔 발표 전이라도 slow_poll 로 계속 본다.
-    if seconds_since_release < 0:
-        gap = (watcher.get("slow_poll", SLOW_POLL_SECONDS)
-               if has_base and watcher.get("early") else PRE_POLL_SECONDS)
-    elif seconds_since_release <= FAST_WINDOW_SECONDS:
-        gap = watcher.get("fast_poll", FAST_POLL_SECONDS)
+def _due(w, t_release, now):
+    """이 감시를 지금 확인할 차례인지."""
+    slot = load_state().get(w["key"]) or {}
+    event_id = "%.0f" % t_release
+    if slot.get("done_for") == event_id:
+        return False                                   # 이미 보냈다
+    since = now - t_release
+    if since < 0:
+        has_base = slot.get("baseline_for") == event_id
+        # 기준을 잡았으면 발표 시각까지 쉰다. 발표 직전에 원문을 두드리면 정작 필요한
+        # 순간에 막힐 수 있다. 시각이 정해지지 않은 감시(early, BOJ)만 계속 본다.
+        if has_base and not w.get("early"):
+            return False
+        gap = w.get("slow_poll", SLOW_POLL_SECONDS) if has_base else PRE_POLL_SECONDS
+    elif since <= FAST_WINDOW_SECONDS:
+        gap = w.get("fast_poll", FAST_POLL_SECONDS)
     else:
-        gap = watcher.get("slow_poll", SLOW_POLL_SECONDS)
-    return now_epoch - _last_poll.get(key, 0) >= gap
+        gap = w.get("slow_poll", SLOW_POLL_SECONDS)
+    # 매초 정각에 불리므로 간격이 0.999초로 재어질 수 있다. 조금 여유를 둔다
+    return now - _last_poll.get(w["key"], 0) >= gap - 0.2
+
+
+def busy():
+    """발표 직전·직후라 아직 못 보낸 지표가 있는지. 릴레이가 이때는 재시작을 미룬다."""
+    now, state = time.time(), load_state()
+    return any(not w.get("early") and -15 <= now - t <= 75
+               and (state.get(w["key"]) or {}).get("done_for") != "%.0f" % t
+               for w, t, _ in _plan[1])
 
 
 def _num(s):
@@ -837,7 +825,6 @@ def build_message(label, detail, events):
     events 는 같은 시각의 캘린더 하위 항목들. 추출한 각 숫자(kind)를 제목으로
     분류한 캘린더 항목과 짝지어, 그 항목의 예상/이전치를 옆에 붙인다.
     짝이 없으면 숫자만 보여준다."""
-    import calendar_relay as cal
     by_kind = {}
     for e in events or []:
         by_kind.setdefault(calendar_kind(e.get("Title")), e)
@@ -877,90 +864,72 @@ def build_message(label, detail, events):
     return "\n".join(out)
 
 
-def tick(bot_token, cal_events, now_epoch=None, send=None):
-    """릴레이 루프가 매 주기 부른다. 보낸 건수를 돌려준다.
+def tick(token, cal_events, now=None, send=None):
+    """매초 불린다. 확인할 차례인 감시마다 따로 원문을 확인한다.
 
-    cal_events 는 calendar_prealert 가 이미 30분마다 갱신해 두는
-    [(발표시각 UTC, 이벤트), ...]. 여기서 또 받아오면 중복 호출이 된다.
-    호출하는 쪽에서 예외를 삼켜야 한다."""
-    now_epoch = time.time() if now_epoch is None else now_epoch
-    if not cal_events:
-        return 0
-    state = load_state()
-    sent = 0
-
-    for w in WATCHERS:
-        hit = armed_events(w, cal_events, now_epoch)
-        if not hit:
+    now 를 주면(테스트) 그 시각으로 보고 이 자리에서 차례로 확인한다."""
+    clock = time.time() if now is None else now
+    started = set()
+    for w, t_release, events in plan(cal_events):
+        key = w["key"]
+        if key in started or not (t_release - w.get("arm_before", ARM_BEFORE_SECONDS) <= clock
+                                  <= t_release + w.get("arm_after", ARM_AFTER_SECONDS)):
             continue
-        t_release, events = hit
-        slot = state.get(w["key"]) or {}
-        # 하위 항목이 여럿이라 개별 ID 대신 발표 시각을 묶음 키로 쓴다
-        event_id = "%.0f" % t_release
-
-        # 이번 발표는 이미 처리했음
-        if slot.get("done_for") == event_id:
+        started.add(key)               # 같은 지표의 발표가 겹치면 이른 것부터
+        if key in _running or not _due(w, t_release, clock):
             continue
-
-        since = now_epoch - t_release
-        has_base = slot.get("baseline_for") == event_id
-        pre = now_epoch < t_release
-
-        # 발표 전에 기준을 이미 잡아 뒀으면 발표 시각까지는 더 받아올 필요가 없다.
-        # 이 가드가 없으면 발표 2분 전부터 1초마다(FAST 창) 본문 페이지를 다시 받아
-        # BEA/Fed 에 발표 직전 100여 회를 쏘게 된다(정작 잡아야 할 순간에 차단 위험).
-        # 발표 시각이 정해지지 않은 early 감시(BOJ)만 예외로 계속 본다.
-        if pre and has_base and not w.get("early"):
-            continue
-
-        if not due_to_poll(w["key"], now_epoch, since, w, has_base):
-            continue
-        _last_poll[w["key"]] = now_epoch
-
-        try:
-            got = w["fetch"]()
-        except Exception as e:
-            print("[지표감시] %s 수집 실패: %s" % (w["key"], repr(e)[:120]))
-            if getattr(e, "code", None) == 403:
-                _last_poll[w["key"]] = now_epoch + 5     # 거절한 곳을 1초마다 두드리지 않는다
-            continue
-        if not got:
-            continue
-        fingerprint, detail = got
-
-        # 발표 전이면 기준만 잡아 둔다. 지난달 내용을 새 발표로 오인하지 않기 위함
-        if pre and not has_base:
-            state[w["key"]] = {"baseline": fingerprint, "baseline_for": event_id}
-            save_state(state)
-            print("[지표감시] %s 기준 확보 (발표 %.0f초 전)" % (w["key"], t_release - now_epoch))
-            continue
-
-        # 기준을 못 잡은 채로 발표 시각을 넘겼으면(릴레이가 그 사이 죽어 있었음)
-        # 지금 내용이 새 것인지 판단할 수 없다. 오발송보다 침묵이 낫다.
-        # dated: 원문에 발표일이 적혀 있어 기준 없이도 새 것인지 안다(EIA 는 발표 전 30분간
-        # 파일을 막아 둘 때가 있어 기준을 못 잡는다).
-        if slot.get("baseline_for") != event_id and not w.get("dated"):
-            continue
-        if fingerprint == slot.get("baseline") or detail is None:
-            continue
-        # 새 발표는 감지됐지만 본문을 아직 못 읽었다(10/28 FOMC·10/30 BOJ 가 링크만
-        # 나간 원인). 1분까지는 다음 확인 때 다시 읽고, 그래도 안 되면 링크라도 보낸다.
-        if (_link_only(detail) or detail.get("partial")) and since < LINK_ONLY_GRACE_SECONDS:
-            continue
-
-        msg = build_message(w["label"], detail, events)
-        ok, permanent = (send or _send)(bot_token, msg)
-        if ok or permanent:
-            slot["done_for"] = event_id
-            state[w["key"]] = slot
-            save_state(state)
-            sent += int(ok)
-            print("[지표감시] %s 발송 (일정 시각 대비 %+.1f초)" % (w["key"], since))
-
-    return sent
+        _running.add(key)
+        _last_poll[key] = clock
+        job = (w, t_release, events, token, send or _send, now)
+        if now is None:
+            _pool.submit(_check, *job)
+        else:
+            _check(*job)
 
 
-def _send(bot_token, msg):
-    import calendar_relay as cal
-    import financialjuice_relay as fj
-    return fj.send_telegram(bot_token, cal.CHAT_ID, msg)
+def _check(w, t_release, events, token, send, now=None):
+    key = w["key"]
+    try:
+        _check_once(w, t_release, events, token, send, now)
+    except Exception as e:
+        print("[지표감시] %s 확인 실패: %s" % (key, repr(e)[:120]))
+        if getattr(e, "code", None) == 403:
+            _last_poll[key] += 5       # 거절한 곳을 1초마다 두드리지 않는다
+    finally:
+        _running.discard(key)
+
+
+def _check_once(w, t_release, events, token, send, now):
+    key, event_id = w["key"], "%.0f" % t_release
+    got = w["fetch"]()
+    if not got:
+        return
+    fingerprint, detail = got
+    clock = time.time() if now is None else now
+    slot = load_state().get(key) or {}
+
+    if slot.get("baseline_for") != event_id:
+        # 발표 전이면 지금 올라와 있는 내용을 기준으로 잡는다. 지난달 것을 새 발표로
+        # 착각하지 않기 위함이다.
+        if clock < t_release:
+            save_slot(key, {"baseline": fingerprint, "baseline_for": event_id})
+            print("[지표감시] %s 기준 확보 (발표 %.0f초 전)" % (key, t_release - clock))
+            return
+        # 기준 없이 발표 시각을 넘겼으면(봇이 그 사이 죽어 있었음) 새 것인지 알 수 없다.
+        # 잘못 보내느니 침묵한다. dated 는 원문에 발표일이 적혀 있어 기준이 없어도 된다.
+        if not w.get("dated"):
+            return
+    if fingerprint == slot.get("baseline") or detail is None:
+        return
+    first = _first_seen.setdefault((key, fingerprint), clock)
+    if _incomplete(detail) and clock - first < INCOMPLETE_GRACE_SECONDS:
+        return
+    ok, permanent = send(token, build_message(w["label"], detail, events))
+    if ok or permanent:
+        save_slot(key, dict(slot, done_for=event_id))
+        print("[지표감시] %s 발송 (발표 %+.1f초)" % (
+            key, (time.time() if now is None else now) - t_release))
+
+
+def _send(token, msg):
+    return fj.send_telegram(token, fj.CHAT_ID, msg, urgent=True)

@@ -22,6 +22,36 @@ class Http(unittest.TestCase):
             self.assertEqual(botlib.http_request(self.f.url + "/a").text, "hi")
         self.assertEqual(self.f.connections, 1)
 
+    def test_여러_스레드가_연결을_나눠_쓴다(self):
+        for _ in range(3):                       # 번역처럼 부를 때마다 새 스레드가 뜨는 경우
+            t = threading.Thread(target=botlib.http_request, args=(self.f.url + "/a",))
+            t.start(); t.join()
+        self.assertEqual(self.f.connections, 1)
+
+    def test_동시에_불러도_응답이_섞이지_않는다(self):
+        self.f.routes["/n/"] = lambda h, p, b: (time.sleep(0.02), (200, {}, p.encode()))[1]
+        out = {}
+        def go(i):
+            for j in range(5):
+                out[i, j] = botlib.http_request("%s/n/%d-%d" % (self.f.url, i, j)).text
+        ts = [threading.Thread(target=go, args=(i,)) for i in range(8)]
+        [t.start() for t in ts]; [t.join() for t in ts]
+        self.assertEqual(out, {(i, j): "/n/%d-%d" % (i, j) for i in range(8) for j in range(5)})
+        self.assertLessEqual(self.f.connections, 8)
+
+    def test_미리_연결(self):
+        botlib.preconnect(self.f.url); botlib.preconnect(self.f.url)
+        self.assertEqual(botlib.http_request(self.f.url + "/a").text, "hi")
+        self.assertEqual(self.f.connections, 1)
+        botlib.preconnect("http://127.0.0.1:9")    # 실패해도 조용히 넘어간다
+
+    def test_HEAD는_본문_없이_헤더만(self):
+        self.f.routes["/h"] = lambda h, p, b: (200, {"Last-Modified": "x"}, b"12345")
+        r = botlib.http_request(self.f.url + "/h", method="HEAD")
+        self.assertEqual((r.data, r.headers.get("Last-Modified")), (b"", "x"))
+        self.assertEqual(botlib.http_request(self.f.url + "/a").text, "hi")
+        self.assertEqual(self.f.connections, 1)
+
     def test_서버가_닫은_연결은_새로_연다(self):
         self.f.routes["/bye"] = lambda h, p, b: (setattr(h, "close_connection", True), (200, {}, b"x"))[1]
         botlib.http_request(self.f.url + "/bye")       # Connection: close 를 말하지 않고 닫는 서버
@@ -107,23 +137,36 @@ class Send(unittest.TestCase):
 
 class Limit(unittest.TestCase):
     def test_몰림은_간격대로_한도는_60초_창으로(self):
-        L = botlib.Limiter(per_min=5, gap=0.02)
+        L = botlib.Limiter(per_min=5, gap=0.02, reserve=2)
         t = time.time()
-        for _ in range(3): L.wait(reserve=2)
+        for _ in range(3): L.wait()
         self.assertLess(time.time() - t, 0.2)
         done = []
-        threading.Thread(target=lambda: (L.wait(reserve=2), done.append("news")), daemon=True).start()
+        threading.Thread(target=lambda: (L.wait(), done.append("news")), daemon=True).start()
         time.sleep(0.1)
         self.assertEqual(done, [])               # 뉴스는 두 자리를 남기고 기다린다
-        t = time.time(); L.wait(); L.wait()       # 급한 글은 바로
+        t = time.time(); L.wait(urgent=True); L.wait(urgent=True)       # 급한 글은 바로
         self.assertLess(time.time() - t, 0.2)
         for i in range(len(L.sent)): L.sent[i] -= 59.8    # 60초가 거의 지났다고 치면 풀린다
         time.sleep(0.45)
-        L.wait(reserve=2)
+        L.wait()
+
+    def test_급한_글은_줄_선_뉴스보다_먼저(self):
+        L, order = botlib.Limiter(gap=0.4), []
+        def news():
+            for i in range(4):
+                L.wait(); order.append("뉴스%d" % i)
+        t = threading.Thread(target=news); t.start()
+        time.sleep(0.5)                          # 뉴스1 까지 나간 직후
+        t0 = time.time(); L.wait(urgent=True); order.append("속보")
+        self.assertLess(time.time() - t0, 0.35)
+        t.join()
+        self.assertEqual(order, ["뉴스0", "뉴스1", "속보", "뉴스2", "뉴스3"])
+        self.assertEqual(L.waiting, 0)
 
     def test_분당_한도를_절대_넘지_않는다(self):
         """가상 시계로 100건을 몰아넣고, 어떤 60초 구간에도 18건을 넘지 않는지."""
-        L, now, stamps = botlib.Limiter(), [1000.0], []
+        L, now, stamps = botlib.Limiter(reserve=2), [1000.0], []
         real = botlib.time
         class T:
             time = staticmethod(lambda: now[0])
@@ -131,7 +174,7 @@ class Limit(unittest.TestCase):
         botlib.time = T
         try:
             for i in range(100):
-                L.wait(reserve=0 if i % 10 == 0 else 2)
+                L.wait(urgent=i % 10 == 0)
                 stamps.append(now[0])
         finally:
             botlib.time = real
@@ -159,7 +202,10 @@ class Translate(unittest.TestCase):
         self.assertEqual(botlib.to_korean("a"), "구글:a")
         self.assertLess(time.time() - t, 0.6)
         self.assertEqual(botlib._gem["off_until"], 0)     # 한 번 느렸다고 쉬지 않는다
-        botlib.to_korean("b"); botlib.to_korean("c")
+        ts = [threading.Thread(target=botlib.to_korean, args=(x,)) for x in "xyz"]
+        time.sleep(0.1); [t.start() for t in ts]; [t.join() for t in ts]
+        self.assertEqual(botlib._gem["slow"], 2)          # 동시에 느린 세 건은 한 번으로 친다
+        time.sleep(0.1); botlib.to_korean("c")
         self.assertGreater(botlib._gem["off_until"], time.time() + 60)   # 연달아 세 번이면 쉰다
         botlib.GEMINI_PATIENCE = 2.5
 

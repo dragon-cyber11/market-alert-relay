@@ -14,3 +14,6 @@ __pycache__/
 
 # 상태 파일 원자적 쓰기용 임시 파일
 .state/*.tmp
+
+# 경제일정 임시 캐시 (재시작 때 이어 쓴다)
+.state/fj_cal_cache.json

@@ -100,6 +100,6 @@ def gemini(fake, answer=lambda text: "번역:" + text, delay=0.0, models=("model
         return 200, {}, {"candidates": [{"content": {"parts": [{"text": out}]}}]}
     fake.routes["/g/"] = on
     botlib.GEMINI_BASE = fake.url + "/g"
-    botlib._gem.update(model=None, off_until=0.0, slow=0)
+    botlib._gem.update(model=None, off_until=0.0, slow=0, slow_at=0.0)
     botlib._WEB_TRANSLATORS = [("web", fake.url + "/web?sl=%s&q=%s", botlib._dict_reply)]
     fake.routes["/web"] = lambda h, p, b: (200, {}, ["구글:" + urllib.parse.parse_qs(p.split("?")[1])["q"][0]])

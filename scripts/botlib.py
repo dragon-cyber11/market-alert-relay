@@ -4,7 +4,7 @@
 두 저장소에 같은 파일이 있다. 고치면 다른 쪽에도 그대로 복사한다.
 표준 라이브러리만 쓴다.
 
-  http()          연결을 재사용하는 요청. 러너 실측(2026-12): 새 연결은 뉴스 확인 0.43초·
+  http_request()  연결을 재사용하는 요청. 러너 실측(2026-12): 새 연결은 뉴스 확인 0.43초·
                   텔레그램 전송 0.64초, 재사용하면 0.12초·0.16초.
   send_message()  텔레그램 전송. 결과를 다섯 가지로 구분해 돌려준다.
   to_korean()     Gemini -> 구글 -> MyMemory 순 번역.
@@ -52,7 +52,8 @@ class Response:
 
 
 MAX_IDLE = 20              # 이보다 오래 논 연결은 서버가 닫았을 수 있어 새로 연다
-_local = threading.local()  # 연결은 스레드마다 따로(http.client 는 동시 사용 불가)
+_idle = {}                 # (방식, 호스트) -> [(연결, 마지막 사용 시각), ...]
+_idle_lock = threading.Lock()
 _PROXY = bool(urllib.request.getproxies().get("https"))
 
 
@@ -67,27 +68,38 @@ def _connect(scheme, netloc, timeout):
     return conn
 
 
-def _usable(conn, last_used):
-    """놀던 연결이 아직 살아 있는지. 읽을 게 있으면 서버가 닫았다는 신호다."""
-    if conn.sock is None or time.time() - last_used > MAX_IDLE:
-        return False
-    return not select.select([conn.sock], [], [], 0)[0]
+def _take(key):
+    """놀고 있는 연결 하나를 꺼낸다(스레드끼리 나눠 쓴다). 없으면 None.
+    읽을 것이 있는 연결은 서버가 닫았다는 신호라 버린다."""
+    while True:
+        with _idle_lock:
+            conn, last = _idle[key].pop() if _idle.get(key) else (None, 0)
+        if conn is None:
+            return None
+        if time.time() - last <= MAX_IDLE and not select.select([conn.sock], [], [], 0)[0]:
+            return conn
+        conn.close()
+
+
+def _give(key, conn):
+    """다 쓴 연결을 돌려놓는다. 오래 논 연결은 이때 정리한다."""
+    now = time.time()
+    with _idle_lock:
+        old = _idle.get(key, [])
+        _idle[key] = [x for x in old if now - x[1] <= MAX_IDLE] + [(conn, now)]
+    for c, last in old:
+        if now - last > MAX_IDLE:
+            c.close()
 
 
 def preconnect(url, timeout=10):
     """곧 쓸 연결을 미리 열어 둔다. 텔레그램 새 연결(0.3초)을 번역을 기다리는 동안 끝낸다."""
     u = urllib.parse.urlsplit(url)
+    key = (u.scheme, u.netloc)
     if _PROXY and u.scheme == "https":
         return
-    pool, key = _local.__dict__.setdefault("pool", {}), (u.scheme, u.netloc)
-    conn, last = pool.get(key, (None, 0))
-    if conn is not None and _usable(conn, last):
-        return
-    if conn is not None:
-        conn.close()
-        del pool[key]
     try:
-        pool[key] = (_connect(u.scheme, u.netloc, timeout), time.time())
+        _give(key, _take(key) or _connect(*key, timeout))
     except NotSent:
         pass                   # 실제로 보낼 때 다시 시도한다
 
@@ -105,16 +117,13 @@ def http_request(url, data=None, headers=None, timeout=10, method=None, redirect
     if _PROXY and u.scheme == "https":      # 프록시를 거치는 개발 환경
         return _via_urllib(url, data, hdrs, timeout, method)
 
-    pool = _local.__dict__.setdefault("pool", {})
     key = (u.scheme, u.netloc)
     path = (u.path or "/") + ("?" + u.query if u.query else "")
     while True:
-        conn, last = pool.pop(key, (None, 0))
-        reused = conn is not None and _usable(conn, last)
-        if conn is not None and not reused:
-            conn.close()
+        conn = _take(key)
+        reused = conn is not None
         if not reused:
-            conn = _connect(u.scheme, u.netloc, timeout)
+            conn = _connect(*key, timeout)
         conn.sock.settimeout(timeout)
         try:
             conn.request(method, path, data, hdrs)
@@ -135,7 +144,7 @@ def http_request(url, data=None, headers=None, timeout=10, method=None, redirect
     if r.will_close:
         conn.close()
     else:
-        pool[key] = (conn, time.time())
+        _give(key, conn)
 
     loc = r.headers.get("Location")
     if r.status in (301, 302, 303, 307, 308) and loc and method != "POST" and redirects:
@@ -182,15 +191,24 @@ class Limiter:
 
     예전엔 건마다 3.5초씩 쉬어서, 발표 순간 13건이 몰리면 마지막 글이 58초 뒤에
     나갔다(2026-12-23). 한도 안의 짧은 몰림은 gap 초 간격으로 바로 보내고, 한도에
-    닿을 때만 기다린다. reserve 는 급한 글(지표 속보) 몫으로 남겨 둘 자리."""
+    닿을 때만 기다린다.
 
-    def __init__(self, per_min=18, gap=1.1):
-        self.per_min, self.gap = per_min, gap
+    urgent(지표 속보)는 줄을 서지 않는다. 보통 글은 reserve 자리를 비워 두고, 급한
+    글이 기다리고 있으면 비켜 준다."""
+
+    def __init__(self, per_min=18, gap=1.1, reserve=0):
+        self.per_min, self.gap, self.reserve = per_min, gap, reserve
         self.sent = collections.deque()
         self.hold_until = 0.0
+        self.waiting = 0             # 기다리는 급한 글 수
         self.lock = threading.Lock()
 
-    def wait(self, reserve=0):
+    def wait(self, urgent=False):
+        """보낼 차례가 올 때까지 기다렸다가 자리를 차지한다."""
+        gap, limit = (min(0.3, self.gap), self.per_min) if urgent else (
+            self.gap, self.per_min - self.reserve)
+        with self.lock:
+            self.waiting += urgent
         while True:
             with self.lock:
                 now = time.time()
@@ -198,12 +216,15 @@ class Limiter:
                     self.sent.popleft()
                 need = self.hold_until - now
                 if self.sent:
-                    need = max(need, self.sent[-1] + self.gap - now)
-                over = len(self.sent) - (self.per_min - reserve)
+                    need = max(need, self.sent[-1] + gap - now)
+                over = len(self.sent) - limit
                 if over >= 0:
                     need = max(need, self.sent[over] + 60 - now)
+                if self.waiting and not urgent:
+                    need = max(need, 0.1)
                 if need <= 0:
                     self.sent.append(now)
+                    self.waiting -= urgent
                     return
             time.sleep(need)
 
@@ -227,7 +248,7 @@ def u16(s):
     return len(s.encode("utf-16-le")) // 2
 
 
-def send_message(token, chat_id, text, quote_from=None, preview=False, reserve=0, tries=3):
+def send_message(token, chat_id, text, quote_from=None, preview=False, urgent=False, tries=3):
     """텔레그램 전송. (결과, 설명) 을 돌려준다.
 
       ok        보냄
@@ -250,7 +271,7 @@ def send_message(token, chat_id, text, quote_from=None, preview=False, reserve=0
     att = 0
     while att < tries:
         att += 1
-        LIMIT.wait(reserve)
+        LIMIT.wait(urgent)
         try:
             http_request(url, urllib.parse.urlencode(fields).encode(), timeout=20, headers={
                 "Content-Type": "application/x-www-form-urlencoded"})
@@ -303,7 +324,7 @@ MODEL_FILE = os.path.join(tempfile.gettempdir(), "gemini_model.json")
 MODEL_TTL = 6 * 3600        # 고른 모델을 기억하는 시간. 봇은 10분마다 새로 뜨는데
                             # 그때마다 목록을 받으면 첫 뉴스가 그만큼 늦는다
 
-_gem = {"model": None, "off_until": 0.0, "slow": 0}
+_gem = {"model": None, "off_until": 0.0, "slow": 0, "slow_at": 0.0}
 _HAN = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
 _PROMPT = (
     "Translate the following %s financial breaking-news headline into "
@@ -486,18 +507,18 @@ def to_korean(text, lang="English"):
         t.start()
         t.join(GEMINI_PATIENCE)
         if t.is_alive():
-            _gem["slow"] += 1
+            now = time.time()
+            if now - _gem["slow_at"] > GEMINI_PATIENCE:    # 동시에 느린 여러 건은 한 번으로
+                _gem["slow"], _gem["slow_at"] = _gem["slow"] + 1, now
             if _gem["slow"] >= 3:
                 _gem["slow"] = 0
                 _gem["off_until"] = time.time() + GEMINI_SLOW_COOLDOWN
                 log("Gemini 가 연달아 느림 -> %d초간 구글 번역으로" % GEMINI_SLOW_COOLDOWN)
             out = web_translate(text, lang)
-            if not (box and box[0]):     # 그 사이 Gemini 가 답했으면 그쪽을 쓴다
-                if out:
-                    return out
+            if not out:
                 t.join(GEMINI_TIMEOUT)
-        else:
-            _gem["slow"] = 0
+            return (box[0] if box else None) or out    # 그 사이 Gemini 가 답했으면 그쪽
+        _gem["slow"] = 0
         if box and box[0]:
             return box[0]
     return web_translate(text, lang)

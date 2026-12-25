@@ -5,7 +5,14 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 import release_watch as r
 
 r.bls_ua = lambda: "test"
-page = lambda text: setattr(r, "http_get", lambda url, ua=None, timeout=8: text)
+
+
+def page(text):
+    """어느 주소를 받든 이 내용이 온 것으로 친다."""
+    r.http_get = lambda url, ua=None, timeout=8: text
+    r._bea["at"] = 0           # BEA RSS 를 잠깐 기억해 둔 것도 지운다
+
+
 vals = lambda d: {i["kind"]: i["value"] for i in d["items"]}
 bad = 0
 
