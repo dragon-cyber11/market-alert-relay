@@ -1,4 +1,5 @@
 import gzip
+import json
 import os
 import socket
 import tempfile
@@ -242,6 +243,15 @@ class Translate(unittest.TestCase):
     def test_한자가_섞이면_다시_시키고_따옴표를_벗긴다(self):
         gemini(self.f, lambda t: '"고쳐 쓴 번역"' if "Rewrite" in t else "중국産 번역")
         self.assertEqual(botlib.to_korean("a", "Chinese"), "고쳐 쓴 번역")
+
+    def test_자주_틀리는_이름은_글에_나올_때만_알려_준다(self):
+        gemini(self.f)
+        asked = lambda: json.loads(self.f.hits[-1][2])["contents"][0]["parts"][0]["text"]
+        names = [("央行", "인민은행")]
+        botlib.to_korean("央行降息", "Chinese", names)
+        self.assertIn("- Translate 央行 as 인민은행.\n- Output only", asked())
+        botlib.to_korean("股市上涨", "Chinese", names)
+        self.assertNotIn("- Translate 央行", asked())
 
     def test_전부_실패하면_None(self):
         gemini(self.f, lambda t: (500, {})); self.f.routes["/web"] = lambda h, p, b: (429, {}, b"")
