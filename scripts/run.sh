@@ -126,9 +126,13 @@ keep_saving() {
 # ---------------------------------------------------------------- 깃허브
 
 next_run() {
-  local try workflow
+  local try workflow api
   workflow=$(basename "${GITHUB_WORKFLOW_REF%@*}")
+  api="repos/$GITHUB_REPOSITORY/actions/workflows/$workflow"
   for try in 1 2 3 4 5; do
+    # 저장소에 60일 동안 커밋이 없으면 깃허브가 예약이 걸린 워크플로를 알아서 꺼 버린다. 그때만
+    # 다시 켠다. 사람이 끈 것(disabled_manually)은 그대로 둔다
+    [ "$(gh api "$api" -q .state)" = disabled_inactivity ] && gh api -X PUT "$api/enable"
     gh workflow run "$workflow" --ref main && { say "다음 실행을 걸어 둠"; return 0; }
     sleep $((try * 3))
   done

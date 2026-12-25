@@ -38,7 +38,12 @@ while time.time() < end:
 
 GH = r"""#!/bin/bash
 echo "$SEAT $*" >> "$BOX/gh.log"
-case "$*" in *jobs*) cat "$BOX/open_jobs" 2>/dev/null ;; esac
+case "$*" in
+  *jobs*) cat "$BOX/open_jobs" 2>/dev/null ;;
+  *.state) cat "$BOX/disabled" 2>/dev/null || echo active ;;
+  */enable) rm "$BOX/disabled" ;;
+  "workflow run"*) [ ! -e "$BOX/disabled" ] || exit 1 ;;
+esac
 exit 0
 """
 
@@ -213,6 +218,18 @@ class Seats(unittest.TestCase):
         count = sh("git", "rev-list", "--count", "refs/relay/state", cwd=self.origin)
         files = sh("git", "ls-tree", "-r", "--name-only", "refs/relay/state", cwd=self.origin)
         self.assertEqual((count, files.split()), ("1", ["heartbeat.txt", "last.txt"]))
+
+    def test_workflow_disabled(self):
+        """두 달 조용해서 깃허브가 꺼 둔 워크플로는 다시 켜서 넘긴다. 사람이 끈 것은 건드리지 않는다."""
+        self.put(os.path.join(self.box, "disabled"), "disabled_inactivity\n")
+        self.assertEqual(self.start(1, seconds=8, chunk=4).wait(20), 0)
+        log = self.gh_log()
+        self.assertLess(log.index("PUT repos/o/r/actions/workflows/relay.yml/enable"), log.index("workflow run"))
+        self.assertEqual(log.count("workflow run"), 1)
+        self.put(os.path.join(self.box, "disabled"), "disabled_manually\n")
+        self.start(1, run="101", seconds=8, chunk=4)
+        self.wait_for(lambda: self.gh_log().count("workflow run") > 1)
+        self.assertEqual(self.gh_log().count("/enable"), 1)
 
     def test_other_runner_dead_at_the_end(self):
         """옆 잡의 러너가 죽은 채 끝날 때가 되면 실행을 강제로 끝내 다음 실행을 막지 않는다."""
