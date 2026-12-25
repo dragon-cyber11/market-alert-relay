@@ -76,6 +76,18 @@ class Http(unittest.TestCase):
         with self.assertRaises(botlib.NotSent):
             botlib.http_request("http://127.0.0.1:%d/" % port)
 
+    def test_답이_늦으면_기다리지_않고_한_번_더_묻는다(self):
+        n = []
+        self.f.routes["/stuck"] = lambda h, p, b: (                 # 첫 요청만 멎고, 다음은 0.4초 만에 답한다
+            n.append(1), time.sleep(3 if len(n) == 1 else 0.4), (200, {}, b"ok"))[2]
+        t = time.time()
+        self.assertEqual(botlib.http_request(self.f.url + "/stuck", timeout=5, stall=0.2).text, "ok")
+        self.assertLess(time.time() - t, 1.5)
+        self.assertEqual(len(n), 2)
+        with self.assertRaises(TimeoutError):                       # stall 이 없으면 정한 시간까지 기다리고 끝
+            botlib.http_request(self.f.url + "/stuck", timeout=0.2)
+        self.assertEqual(len(n), 3)
+
     def test_끊긴_조회는_새_연결로_다시(self):
         n = []
         self.f.routes["/flaky"] = lambda h, p, b: n.append(1) or (None if len(n) == 1 else (200, {}, b"ok"))
