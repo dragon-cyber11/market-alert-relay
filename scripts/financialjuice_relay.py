@@ -36,8 +36,8 @@ STATE_DIR = os.environ.get("STATE_DIR", ".state")
 LAST_ID_FILE = os.path.join(STATE_DIR, "fj_last_newsid.txt")
 HEARTBEAT_FILE = os.path.join(STATE_DIR, "fj_heartbeat.txt")
 SENT_TITLES_FILE = os.path.join(STATE_DIR, "fj_sent_titles.json")
-INFO_CACHE_FILE = os.path.join(STATE_DIR, "fj_info_cache.txt")  # 커밋 안 함(임시 캐시)
-FAIL_FILE = os.path.join(STATE_DIR, "fj_fail.json")             # 커밋 안 함(장애 감시용)
+INFO_CACHE_FILE = os.path.join(STATE_DIR, "fj_info_cache.txt")  # 이름에 cache 가 들면 저장하지 않는다
+FAIL_FILE = os.path.join(STATE_DIR, "fj_fail.json")
 
 SENT_TITLES_TTL_SECONDS = 24 * 3600   # 같은 제목은 24시간 안에는 다시 안 보냄
 SENT_TITLES_MAX = 500
@@ -51,6 +51,7 @@ MAX_AGE_SECONDS = 3600
 MAX_PER_CYCLE = 18                    # 한 번에 보내는 최대 건수. 나머지는 다음 주기에 이어서
 MAX_TITLE_CHARS = 1200                # 원문+번역이 텔레그램 4096자 제한을 넘지 않게
 FAIL_ALERT_AFTER_SECONDS = 300        # 이만큼 계속 못 가져오면 채널에 한 번 알린다
+GAP_ALERT_SECONDS = 1800              # 이만큼 멎었다가 다시 시작하면 채널에 알린다
 HEARTBEAT_SECONDS = 60
 
 # 새 글 확인 간격. 파이낸셜주스는 GitHub 러너 IP 에 분당 약 30회만 허용한다(처음 ~34회
@@ -242,7 +243,8 @@ def save_titles():
     atomic_write(SENT_TITLES_FILE, json.dumps(_titles))
 
 
-# 하트비트: 감시견(relay-watchdog)이 첫 칸의 시각을 보고, 나머지는 사람이 원인을 찾는 용도다.
+# 하트비트: 1분마다 새로 써서 살아 있음을 알린다(run.sh 는 저장이 3분 끊기면 멎은 것으로 본다).
+# 내용은 사람이 원인을 찾는 용도다.
 #   send  이번 구간(10분)의 전송 결과
 #   lag   발행 뒤 우리 눈에 보이기까지 걸린 초. 이 값이 크면 무료 피드 자체가 늦게 주는
 #         것이라 우리 쪽을 조여도 소용없다
@@ -392,6 +394,21 @@ def note_result(err=None):
         send_telegram(token, CHAT_ID, note)
 
 
+def note_gap(token):
+    """오래 멎었다가 다시 시작했으면 채널에 알린다. 러너 하나가 죽은 정도면 몇 분 안에
+    이어받으므로, 여기까지 오는 건 둘 다 죽었거나 깃허브 자체가 멎었을 때다."""
+    try:
+        with open(HEARTBEAT_FILE, encoding="utf-8") as f:
+            beat = datetime.strptime(f.read(20), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except (OSError, ValueError):
+        return
+    gap = time.time() - beat.timestamp()
+    if gap >= GAP_ALERT_SECONDS:
+        write_heartbeat()               # 먼저 적어야 다시 떠도 또 알리지 않는다
+        send_telegram(token, CHAT_ID, "⚠️ 뉴스 릴레이가 %d분 동안 멎었다가 다시 시작했습니다."
+                      % (gap // 60))
+
+
 # ---------------------------------------------------------------- 실행
 
 # 지표 모듈은 각 스레드 안에서 불러온다. 거기서 무슨 일이 나도 뉴스는 계속 나가야 한다.
@@ -433,8 +450,9 @@ def _every_second(name, step, token, stop):
 
 
 def run_loop(duration):
-    """duration 초 동안 돈다. 끝나면 워크플로가 상태를 저장하고 새 코드로 다시 띄운다."""
+    """duration 초 동안 돈다. 끝나면 run.sh 가 새 코드로 다시 띄운다."""
     token = os.environ["TELEGRAM_BOT_TOKEN"]
+    note_gap(token)
     stop = threading.Event()
     threads = [_every_second("지표 원출처 감시", _watch_releases, token, stop),
                _every_second("지표 일정", _run_schedule, token, stop)]

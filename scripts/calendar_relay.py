@@ -1,6 +1,6 @@
 # 경제일정 알림 — 파이낸셜주스 GetCalendar
 #
-# 보내는 시각 (릴레이가 매초 tick() 을 부르고, 슬롯별 하루 한 번은 .state/cal_sent.json 이 지킨다)
+# 보내는 시각 (릴레이가 매초 tick() 을 부르고, 슬롯별 하루 한 번은 cal_sent.json 이 지킨다)
 #   한국시간   매일 06:25   앞으로 24시간
 #   미국동부   매일 06:25   앞으로 24시간 (서머타임 자동)
 #   한국시간   월요일 06:00  앞으로 7일
@@ -10,7 +10,7 @@
 #   ImpID 는 1=높음 2=중간 3=낮음. 숫자가 거꾸로다. 인베스팅 별 3개 = ImpID 1.
 #
 # 손으로 돌리기 (.github/workflows/calendar.yml)
-#   python3 scripts/calendar_relay.py dry | test | weekly-dry | weekly-test | normal
+#   python3 scripts/calendar_relay.py dry | test | weekly-dry | weekly-test
 import json
 import os
 import re
@@ -247,21 +247,16 @@ def tick(token):
 
 
 def main():
-    mode = (sys.argv[1] if len(sys.argv) > 1 else "normal").lower()
+    """손으로 한 번 보내 보기. 정규 발송 기록(cal_sent.json)은 건드리지 않는다."""
+    mode = sys.argv[1].lower() if len(sys.argv) > 1 else "dry"
     dry = mode.endswith("dry")
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     if not token and not dry:
         raise SystemExit("TELEGRAM_BOT_TOKEN 이 없음")
     os.makedirs(fj.STATE_DIR, exist_ok=True)
-    now_utc = datetime.now(timezone.utc)
-    if mode == "normal":
-        slot, today = due_slot(now_utc, fj.load_json(STATE_PATH))
-        if not slot:
-            return print("지금은 보낼 시각이 아님")
-    else:
-        want = "weekly" if mode.startswith("weekly") else "kst"
-        slot, today = next(s for s in SLOTS if s[0] == want), None
-    send_slot(token, slot, today, now_utc, dry)
+    want = "weekly" if mode.startswith("weekly") else "kst"
+    slot = next(s for s in SLOTS if s[0] == want)
+    send_slot(token, slot, None, datetime.now(timezone.utc), dry)
 
 
 if __name__ == "__main__":

@@ -160,6 +160,18 @@ class News(Relay):
         fj.poll_news(); fj.note_result(); fj.note_result()
         self.assertEqual(self.heads()[1:], ["✅ 뉴스 릴레이 정상화"])
 
+    def test_오래_멎었다가_돌아오면_한_번_알린다(self):
+        def beat(ago):
+            fj.atomic_write(fj.HEARTBEAT_FILE, iso(time.time() - ago)[:19] + "Z latest_newsid=1 count=20\n")
+        fj.note_gap("T")                       # 처음이라 기록이 없으면 조용히
+        beat(600)
+        fj.note_gap("T")
+        self.assertEqual(self.tg.texts, [])
+        beat(3000)
+        fj.note_gap("T")
+        fj.note_gap("T")
+        self.assertEqual(self.tg.texts, ["⚠️ 뉴스 릴레이가 50분 동안 멎었다가 다시 시작했습니다."])
+
     def test_하트비트(self):
         self.fj.add(101, "n1", age=12)
         self.tg.script = ["drop"]
