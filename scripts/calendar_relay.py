@@ -24,7 +24,7 @@ import botlib
 import financialjuice_relay as fj
 import indicators_ko
 
-STATE_PATH = os.path.join(fj.STATE_DIR, "cal_sent.json")
+STATE_PATH = os.path.join(botlib.STATE_DIR, "cal_sent.json")
 HEADER_DAY = "📈 주요 경제일정 (한국시간)"
 HEADER_WEEK = "📈 이번주 주요 경제일정 (한국시간)"
 LATE_LIMIT_HOUR = 11      # 이 시각을 넘기면 그 날은 포기
@@ -224,9 +224,9 @@ def send_slot(token, slot, today, now_utc, dry=False):
     results = [botlib.send_message(token, fj.CHAT_ID, m)[0] for m in msgs]
     # 실패했어도 오늘치는 끝난 것으로 기록한다. 매번 다시 시도하면 중복될 위험이 더 크다.
     if today:
-        state = fj.load_json(STATE_PATH)
+        state = botlib.load_json(STATE_PATH)
         state[key] = today
-        fj.atomic_write(STATE_PATH, json.dumps(state, ensure_ascii=False, indent=1))
+        botlib.atomic_write(STATE_PATH, json.dumps(state, ensure_ascii=False, indent=1))
     print("[경제일정] %s 일정 %d건, %d통: %s" % (key, len(events), len(msgs), ",".join(results)))
 
 
@@ -240,7 +240,7 @@ def tick(token):
         return
     _next_check = time.time() + 10
     now_utc = datetime.now(timezone.utc)
-    slot, today = due_slot(now_utc, fj.load_json(STATE_PATH))
+    slot, today = due_slot(now_utc, botlib.load_json(STATE_PATH))
     if slot:
         _next_check = time.time() + 60          # 일정을 못 받으면 1분 뒤 다시
         send_slot(token, slot, today, now_utc)
@@ -253,7 +253,7 @@ def main():
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     if not token and not dry:
         raise SystemExit("TELEGRAM_BOT_TOKEN 이 없음")
-    os.makedirs(fj.STATE_DIR, exist_ok=True)
+    os.makedirs(botlib.STATE_DIR, exist_ok=True)
     want = "weekly" if mode.startswith("weekly") else "kst"
     slot = next(s for s in SLOTS if s[0] == want)
     send_slot(token, slot, None, datetime.now(timezone.utc), dry)

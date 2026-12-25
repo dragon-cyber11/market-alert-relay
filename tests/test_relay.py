@@ -59,7 +59,7 @@ class Relay(unittest.TestCase):
         self.tg, self.fj = Telegram(self.f), FJ(self.f)
         gemini(self.f, delay=0.02)
         self.dir = tempfile.mkdtemp()
-        for m, names in ((fj, ("LAST_ID_FILE", "HEARTBEAT_FILE", "HANDLED_FILE", "INFO_CACHE_FILE", "FAIL_FILE")),
+        for m, names in ((fj, ("HEARTBEAT_FILE", "HANDLED_FILE", "INFO_CACHE_FILE", "FAIL_FILE")),
                          (pre, ("STATE_FILE", "CACHE_FILE")), (cal, ("STATE_PATH",)), (rw, ("STATE_FILE",))):
             for n in names:
                 setattr(m, n, os.path.join(self.dir, os.path.basename(getattr(m, n))))
@@ -70,7 +70,7 @@ class Relay(unittest.TestCase):
 
     def restart(self):
         """프로세스가 새로 뜬 것과 같게 — 파일에 남은 것만 이어진다."""
-        fj._handled = fj._fail = None
+        fj._handled = fj._feed = None
         fj.SEND_LOG.clear(); fj.FEED_LAG.clear()
         pre._events, pre._fetched_at, pre._next_try = [], None, 0.0
         cal._next_check = 0.0
@@ -137,18 +137,9 @@ class News(Relay):
         self.restart(); fj.poll_news()
         self.assertEqual(len(self.tg.got), 1)
 
-    def test_옛_형식에서_넘어와도_겹치거나_빠지지_않는다(self):
-        for i in (101, 102, 103):
-            self.fj.add(i, "n%d" % i)
-        os.remove(fj.HANDLED_FILE)                          # 옛 봇: 마지막 번호와 제목만 적어 뒀다
-        fj.atomic_write(fj.LAST_ID_FILE, "102")
-        fj.atomic_write(fj.HANDLED_FILE, json.dumps({"n102": int(time.time())}))
-        self.restart(); fj.poll_news(); fj.poll_news()
-        self.assertEqual(self.heads(), ["번역:n103"])
-
     def test_주말처럼_오래_조용해도_다음_글을_보낸다(self):
         old = {k: t - 3 * 86400 for k, t in json.load(open(fj.HANDLED_FILE)).items()}
-        fj.atomic_write(fj.HANDLED_FILE, json.dumps(old))
+        botlib.atomic_write(fj.HANDLED_FILE, json.dumps(old))
         self.fj.add(101, "monday news")
         self.restart(); fj.poll_news()
         self.assertEqual(self.heads(), ["번역:monday news"])
@@ -185,7 +176,8 @@ class News(Relay):
     def test_오래_못_가져오면_한_번만_알리고_복구도_알린다(self):
         self.fj.fail = 500
         for ago in (0, 100, 301, 400):
-            fj._fail = dict(fj._fail or {}, since=int(time.time()) - ago) if ago else fj._fail
+            if ago:
+                fj._feed.state["since"] = int(time.time()) - ago
             with self.assertRaises(Exception) as c:
                 fj.poll_news()
             fj.note_result(c.exception)
@@ -196,7 +188,7 @@ class News(Relay):
 
     def test_오래_멎었다가_돌아오면_한_번_알린다(self):
         def beat(ago):
-            fj.atomic_write(fj.HEARTBEAT_FILE, iso(time.time() - ago)[:19] + "Z latest_newsid=1 count=20\n")
+            botlib.atomic_write(fj.HEARTBEAT_FILE, iso(time.time() - ago)[:19] + "Z latest_newsid=1 count=20\n")
         fj.note_gap("T")                       # 처음이라 기록이 없으면 조용히
         beat(600)
         fj.note_gap("T")

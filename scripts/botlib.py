@@ -7,6 +7,8 @@
   http_request()  연결을 재사용하는 요청. 러너 실측(2026-12): 새 연결은 뉴스 확인 0.43초·
                   텔레그램 전송 0.64초, 재사용하면 0.12초·0.16초.
   Handled         이미 처리한 글의 기록.
+  Outage          피드가 오래 막혔을 때와 풀렸을 때 한 번씩만 알리기.
+  every_second()  뉴스와 따로 매초 도는 일.
   send_message()  텔레그램 전송. 결과를 다섯 가지로 구분해 돌려준다.
   to_korean()     Gemini -> 구글 -> MyMemory 순 번역.
 """
@@ -174,11 +176,12 @@ def _via_urllib(url, data, hdrs, timeout, method):
         raise NotSent(e.reason)
 
 
-def get_json(url, headers=None, timeout=15, tries=3, backoff=(1.0, 3.0)):
-    """JSON 조회. 일시 오류(5xx·429·연결)는 재시도하고, 요청 자체가 틀린 4xx 는 바로 올린다."""
+def get(url, parse=Response.json, headers=None, timeout=15, tries=3, backoff=(1.0, 3.0)):
+    """조회해서 parse 한 값. 일시 오류(5xx·429·연결·깨진 응답)는 다시 하고, 요청 자체가 틀린
+    4xx 는 바로 올린다."""
     for att in range(tries):
         try:
-            return http_request(url, headers=headers, timeout=timeout).json()
+            return parse(http_request(url, headers=headers, timeout=timeout))
         except Exception as e:
             fatal = isinstance(e, urllib.error.HTTPError) and 400 <= e.code < 500 and e.code != 429
             if fatal or att == tries - 1:
@@ -252,6 +255,47 @@ class Handled:
         """최근 것 keep 개만 남긴다."""
         self.at = dict(sorted(self.at.items(), key=lambda x: x[1], reverse=True)[:self.keep])
         atomic_write(self.path, json.dumps(self.at, ensure_ascii=False))
+
+
+class Outage:
+    """계속 실패하면 한 번, 그러다 풀리면 한 번 알리게 해 준다. 재시작해도 이어지도록 적어 둔다."""
+
+    def __init__(self, path, after):
+        self.path, self.after = path, after      # after 초 넘게 실패하면 알린다
+        self.state = load_json(path)             # 비어 있으면 정상
+
+    def note(self, failed):
+        """알릴 때면 ("down" 또는 "up", 지난 분), 아니면 None."""
+        if not failed and not self.state:
+            return None
+        now, before = int(time.time()), dict(self.state)
+        since, what = self.state.setdefault("since", now), None
+        if not failed:
+            what, self.state = "up" if before.get("alerted") else None, {}
+        elif not before.get("alerted") and now - since >= self.after:
+            what, self.state["alerted"] = "down", True
+        if self.state != before:
+            atomic_write(self.path, json.dumps(self.state))
+        return (what, (now - since) // 60) if what else None
+
+
+# ---------------------------------------------------------------- 따로 도는 일
+
+def every_second(name, step, stop):
+    """step() 을 매초 정각에 부르는 스레드. 오류가 나도 계속 돈다.
+    정각에 맞추는 이유: 지표는 08:30:00 처럼 딱 떨어지는 시각에 나온다."""
+    def run():
+        while not stop.is_set():
+            pause = 0
+            try:
+                step()
+            except Exception as e:
+                log("%s 오류: %s" % (name, repr(e)[:200]))
+                pause = 4
+            stop.wait(pause + 1.0 - time.time() % 1.0)
+    t = threading.Thread(target=run, name=name, daemon=True)
+    t.start()
+    return t
 
 
 # ---------------------------------------------------------------- 텔레그램
@@ -395,6 +439,7 @@ MODEL_TTL = 6 * 3600        # 고른 모델을 기억하는 시간. 봇은 10분
                             # 그때마다 목록을 받으면 첫 뉴스가 그만큼 늦는다
 
 _gem = {"model": None, "off_until": 0.0, "slow": 0, "slow_at": 0.0}
+_model_lock = threading.Lock()
 _HAN = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
 _PROMPT = (
     "Translate the following %s financial breaking-news headline into "
@@ -433,8 +478,11 @@ def _model_rank(name):
 
 
 def _gem_model():
-    if _gem["model"]:
-        return _gem["model"]
+    with _model_lock:          # 여러 건을 동시에 번역해도 목록은 한 번만 받는다
+        return _gem["model"] or _pick_model()
+
+
+def _pick_model():
     name = GEMINI_MODEL and "models/" + GEMINI_MODEL.replace("models/", "")
     if not name:
         try:

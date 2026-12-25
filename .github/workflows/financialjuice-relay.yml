@@ -49,7 +49,9 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           CONTACT_EMAIL: ${{ secrets.CONTACT_EMAIL }}
-        run: scripts/run.sh relay python3 -u scripts/financialjuice_relay.py
+        run: |
+          rm -f .state/fj_last_newsid.txt      # 옛 형식. 첫 교대가 끝나면 이 줄을 지운다
+          scripts/run.sh relay python3 -u scripts/financialjuice_relay.py
 
       - name: Save state
         if: cancelled()

@@ -10,6 +10,7 @@ import os
 import time
 from datetime import datetime, timedelta, timezone
 
+import botlib
 import calendar_relay as cal
 import financialjuice_relay as fj
 
@@ -20,8 +21,8 @@ REFRESH_SECONDS = 1800             # 일정을 다시 받는 주기
 REFRESH_SOON_SECONDS = 600         # 15분 안에 발표가 있으면 예상치가 바뀔 수 있어 더 자주
 RETRY_SECONDS = 300                # 실패했을 때 다시 시도하기까지
 
-STATE_FILE = os.path.join(fj.STATE_DIR, "cal_prealert.json")
-CACHE_FILE = os.path.join(fj.STATE_DIR, "fj_cal_cache.json")   # 커밋 안 함. 재시작 때 이어 쓴다
+STATE_FILE = os.path.join(botlib.STATE_DIR, "cal_prealert.json")
+CACHE_FILE = os.path.join(botlib.STATE_DIR, "fj_cal_cache.json")   # 커밋 안 함. 재시작 때 이어 쓴다
 
 _events = []                       # [(발표시각 UTC, 이벤트), ...]
 _fetched_at = None                 # None 이면 아직 캐시 파일도 안 읽음
@@ -42,7 +43,7 @@ def refresh(now):
     """일정을 새로 받는다. 실패하면 이전 것을 계속 쓰고 5분 뒤 다시 시도."""
     global _fetched_at, _next_try
     if _fetched_at is None:                      # 앞 프로세스가 받아 둔 것부터
-        saved = fj.load_json(CACHE_FILE)
+        saved = botlib.load_json(CACHE_FILE)
         _fetched_at = saved.get("at") or 0
         _use(saved.get("events") or [])
     soon = any(0 < t.timestamp() - now <= 900 for t, _ in _events)
@@ -66,7 +67,7 @@ def refresh(now):
     rows += [e for t, e in _events
              if 0 <= now - t.timestamp() < KEEP_PAST_SECONDS and event_key(e) not in seen]
     _use(rows)
-    fj.atomic_write(CACHE_FILE, json.dumps({"at": now, "events": rows}, ensure_ascii=False))
+    botlib.atomic_write(CACHE_FILE, json.dumps({"at": now, "events": rows}, ensure_ascii=False))
 
 
 def event_key(e):
@@ -102,7 +103,7 @@ def tick(token, now=None):
             due.setdefault(t, []).append(e)
     if not due:
         return 0
-    state, sent = fj.load_json(STATE_FILE), 0
+    state, sent = botlib.load_json(STATE_FILE), 0
     for t in sorted(due):
         group = sorted((e for e in due[t] if event_key(e) not in state),
                        key=lambda e: (e.get("CountryCode") or "", e.get("Title") or ""))
@@ -114,7 +115,7 @@ def tick(token, now=None):
             if not ok and not permanent:
                 return sent          # 기록하지 않았으니 다음 초에 창 안이면 다시 시도한다
         state.update((event_key(e), now) for e in group)
-        fj.atomic_write(STATE_FILE, json.dumps(
+        botlib.atomic_write(STATE_FILE, json.dumps(
             {k: v for k, v in state.items() if now - v < 24 * 3600}))
         print("[5분 전 알림] %s 지표 %d건" % (t.astimezone(cal.KST).strftime("%H:%M"), len(group)))
     return sent

@@ -53,7 +53,7 @@ import botlib
 import calendar_relay as cal
 import financialjuice_relay as fj
 
-STATE_FILE = os.path.join(fj.STATE_DIR, "release_watch.json")
+STATE_FILE = os.path.join(botlib.STATE_DIR, "release_watch.json")
 
 # 발표 몇 초 전부터 baseline(발표 전 원문 지문)을 떠 둘지.
 # [중요] 넉넉히 잡아야 한다. 예전 120초는 너무 좁아서, 발표 순간 뉴스가 몰려
@@ -747,14 +747,14 @@ _plan = (None, [])           # (일정 목록, [(감시, 발표시각, [일정, 
 
 
 def load_state():
-    return fj.load_json(STATE_FILE)
+    return botlib.load_json(STATE_FILE)
 
 
 def save_slot(key, slot):
     with _lock:
         state = load_state()
         state[key] = slot
-        fj.atomic_write(STATE_FILE, json.dumps(state, ensure_ascii=False))
+        botlib.atomic_write(STATE_FILE, json.dumps(state, ensure_ascii=False))
 
 
 def plan(cal_events):

@@ -27,13 +27,12 @@ sys.modules.setdefault("financialjuice_relay", sys.modules[__name__])
 
 import botlib
 import indicators_ko
-from botlib import STATE_DIR, atomic_write, load_json
+from botlib import STATE_DIR
 
 HOME_URL = "https://www.financialjuice.com/home"
 API_URL = "https://live.financialjuice.com/FJService.asmx/"
 CHAT_ID = "@haesunking"
 
-LAST_ID_FILE = os.path.join(STATE_DIR, "fj_last_newsid.txt")    # 옛 형식. 넘어올 때 한 번만 읽는다
 HEARTBEAT_FILE = os.path.join(STATE_DIR, "fj_heartbeat.txt")
 HANDLED_FILE = os.path.join(STATE_DIR, "fj_sent_titles.json")
 INFO_CACHE_FILE = os.path.join(STATE_DIR, "fj_info_cache.txt")  # 이름에 cache 가 들면 저장하지 않는다
@@ -222,7 +221,7 @@ def write_heartbeat():
     if FEED_LAG:
         lag = sorted(FEED_LAG)
         line += " lag최근%d건=%d~%d초(중앙%d초)" % (len(lag), lag[0], lag[-1], lag[len(lag) // 2])
-    atomic_write(HEARTBEAT_FILE, line + "\n")
+    botlib.atomic_write(HEARTBEAT_FILE, line + "\n")
 
 
 # ---------------------------------------------------------------- 전송
@@ -266,21 +265,6 @@ def deliver(token, batch):
 _handled = None    # 처리한 글 기록. 뉴스 스레드만 쓴다
 
 
-def _first_record(items):
-    """번호 기록이 없으면(처음이거나 옛 형식에서 넘어온 직후) 지금까지의 글은 처리한 것으로
-    적는다. 안 그러면 이미 나간 글이 다시 쏟아진다."""
-    try:
-        with open(LAST_ID_FILE) as f:
-            base = int(f.read())
-    except (OSError, ValueError):
-        base = news_id_of(items[-1])
-    for n in items:
-        if news_id_of(n) <= base:
-            _handled.add(news_id_of(n), normalize_title(clip(n.get("Title"))))
-    _handled.save()
-    print("초기화: NewsID %d 까지는 이미 처리한 것으로 봄" % base)
-
-
 def poll_news():
     """새 글을 한 번 확인해서 보낸다."""
     global _handled
@@ -290,8 +274,10 @@ def poll_news():
     items = collect_items(known)
     if not items:
         raise RuntimeError("뉴스 응답이 비어 있음")
-    if not known:
-        _first_record(items)
+    if not known:                   # 처음 실행. 지금까지의 글은 처리한 것으로 본다
+        for n in items:
+            _handled.add(news_id_of(n), normalize_title(clip(n.get("Title"))))
+        _handled.save()
     _hb.update(latest=news_id_of(items[-1]), count=len(items))
 
     now, batch, skipped = int(time.time()), {}, False
@@ -323,35 +309,19 @@ def poll_news():
 
 # ---------------------------------------------------------------- 장애 감시
 
-_fail = None       # {} 이면 정상. 재시작해도 이어지도록 파일에도 남긴다
+_feed = None       # 뉴스 받기가 막혔는지
 
 
 def note_result(err=None):
     """뉴스를 계속 못 가져오면 채널에 한 번 알리고, 복구되면 한 번 더 알린다."""
-    global _fail
-    if _fail is None:
-        _fail = load_json(FAIL_FILE)
-    if err is None and not _fail:
-        return
-    now, note = int(time.time()), ""
-    if err is None:
-        note = "✅ 뉴스 릴레이 정상화" if _fail.get("alerted") else ""
-        _fail = {}
-    else:
-        _fail.setdefault("since", now)
-        _fail["last_error"] = str(err)[:200]
-        if not _fail.get("alerted") and now - _fail["since"] >= FAIL_ALERT_AFTER_SECONDS:
-            _fail["alerted"] = True
-            note = "⚠️ 뉴스 릴레이 오류\n%d분째 뉴스를 가져오지 못하고 있습니다.\n원인: %s" % (
-                (now - _fail["since"]) // 60, _fail["last_error"])
-    try:
-        with open(FAIL_FILE, "w") as f:
-            json.dump(_fail, f)
-    except OSError:
-        pass
-    token = os.environ.get("TELEGRAM_BOT_TOKEN")
-    if note and token:
-        send_telegram(token, CHAT_ID, note)
+    global _feed
+    if _feed is None:
+        _feed = botlib.Outage(FAIL_FILE, FAIL_ALERT_AFTER_SECONDS)
+    change = _feed.note(err is not None)
+    if change:
+        what, minutes = change
+        send_telegram(os.environ["TELEGRAM_BOT_TOKEN"], CHAT_ID, "✅ 뉴스 릴레이 정상화" if what == "up" else
+                      "⚠️ 뉴스 릴레이 오류\n%d분째 뉴스를 가져오지 못하고 있습니다.\n원인: %s" % (minutes, str(err)[:200]))
 
 
 def note_gap(token):
@@ -386,30 +356,13 @@ def _release_pending():
     return watch is not None and watch.busy()
 
 
-def _every_second(name, step, token, stop):
-    """step 을 매초 정각에 부르는 스레드.
-    정각에 맞추는 이유: 지표는 08:30:00 처럼 딱 떨어지는 시각에 나온다."""
-    def run():
-        while not stop.is_set():
-            pause = 0
-            try:
-                step(token)
-            except Exception as e:
-                print("%s 오류: %s" % (name, repr(e)[:200]))
-                pause = 4
-            stop.wait(pause + 1.0 - time.time() % 1.0)
-    t = threading.Thread(target=run, name=name, daemon=True)
-    t.start()
-    return t
-
-
 def run_loop(duration):
     """duration 초 동안 돈다. 끝나면 run.sh 가 새 코드로 다시 띄운다."""
     token = os.environ["TELEGRAM_BOT_TOKEN"]
     note_gap(token)
     stop = threading.Event()
-    threads = [_every_second("지표 원출처 감시", _watch_releases, token, stop),
-               _every_second("지표 일정", _run_schedule, token, stop)]
+    threads = [botlib.every_second("지표 원출처 감시", lambda: _watch_releases(token), stop),
+               botlib.every_second("지표 일정", lambda: _run_schedule(token), stop)]
 
     end = time.time() + duration
     while time.time() < end or (time.time() < end + RESTART_GRACE_SECONDS and _release_pending()):
